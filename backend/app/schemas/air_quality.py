@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from enum import Enum
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 from app.schemas.location_validation import validate_coordinate
 
@@ -120,6 +120,9 @@ class AirQualityOverviewResponse(BaseModel):
     pollutants: list[PollutantReading]
     hourly_trend: list[HourlyTrendPoint] = Field(default_factory=list)
     error_detail: str | None = None
+
+    _resolved_timezone_name: str | None = PrivateAttr(default=None)
+    _resolved_utc_offset_seconds: int | None = PrivateAttr(default=None)
 
 
 class LocationSearchResponse(BaseModel):

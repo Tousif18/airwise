@@ -34,6 +34,9 @@ from app.schemas.family import CommuteMethod, FamilyProfile, SensitivityLevel, V
 from app.services.context_builder import build_ai_context
 from app.services.decision_engine import DeterministicDecisionEngine
 from app.services.gemini_service import GeminiAssistantService, SYSTEM_INSTRUCTION
+from app.services.indoor_advisor import IndoorAirAdvisorService
+from app.services.open_meteo import OpenMeteoAirQualityService
+from app.schemas.indoor import HomeEnvironmentProfile
 
 
 def _sample_location() -> LocationOption:
@@ -286,6 +289,106 @@ def test_stale_environmental_data_is_detected_and_flagged() -> None:
     assert assessment.current_conditions.is_stale is True
     assert any("Stale environmental data" in lim for lim in assessment.limitations)
     assert context["telemetry_integrity"]["is_stale"] is True
+
+
+@pytest.mark.asyncio
+async def test_decision_engine_enforces_observation_staleness_across_timezones_and_propagates_warnings() -> None:
+    import httpx
+
+    # Reference clock: 2026-12-13 13:00 UTC (18:30 IST, 08:00 EST)
+    fixed_now = datetime(2026, 12, 13, 13, 0, tzinfo=timezone.utc)
+    settings = Settings(air_quality_observation_stale_minutes=180, gemini_api_key="")
+    engine = DeterministicDecisionEngine(settings, now_fn=lambda: fixed_now)
+    profile = _sample_profile(sensitivity_level=SensitivityLevel.STANDARD, children_count=0, elderly_count=0, has_respiratory_condition=False)
+
+    # 1. Naive Asia/Kolkata observation > 180 min old (14:00 IST = 08:30 UTC -> 270 min old)
+    stale_ist = _sample_air_quality(
+        us_aqi=35.0,
+        european_aqi=15.0,
+        cpcb_aqi=40,
+        cpcb_category="Good",
+        pm25=10.0,
+        data_status=DataStatus.LIVE,
+        is_stale=False,
+        observation_time="2026-12-13T14:00",
+        fetched_at=fixed_now,
+    )
+    stale_assessment = engine.assess(stale_ist, profile)
+    assert stale_assessment.is_stale is True
+    assert "270 minutes old" in (stale_assessment.stale_reason or "")
+    assert any("staleness warning" in rule.lower() for rule in stale_assessment.safety_rules_summary)
+
+    fallback = engine.build_fallback_response(stale_assessment, stale_ist, profile, question="Should we ventilate?")
+    assert "stale telemetry notice" in fallback.summary.lower()
+    assert fallback.current_conditions.is_stale is True
+
+    indoor_advisor = IndoorAirAdvisorService(
+        settings=settings,
+        gemini_service=GeminiAssistantService(settings, decision_engine=engine),
+        decision_engine=engine,
+    )
+    indoor_res = indoor_advisor.build_fallback(
+        home=HomeEnvironmentProfile(),
+        air_quality=stale_ist,
+        assessment=stale_assessment,
+    )
+    assert "stale outdoor telemetry notice" in indoor_res.summary.lower()
+    assert indoor_res.outdoor_conditions.is_stale is True
+
+    # 2. Naive Asia/Kolkata observation <= 180 min old (16:30 IST = 11:00 UTC -> 120 min old) -> fresh
+    fresh_ist = _sample_air_quality(
+        us_aqi=35.0,
+        european_aqi=15.0,
+        cpcb_aqi=40,
+        cpcb_category="Good",
+        pm25=10.0,
+        data_status=DataStatus.LIVE,
+        is_stale=False,
+        observation_time="2026-12-13T16:30",
+        fetched_at=fixed_now,
+    )
+    fresh_assessment = engine.assess(fresh_ist, profile)
+    assert fresh_assessment.is_stale is False
+
+    # 3. Negative UTC offset (America/New_York, UTC-5 in Dec): 07:00 EST == 12:00 UTC -> 60 min old -> fresh
+    ny_loc = LocationOption(
+        id="nyc-us",
+        name="New York",
+        country="United States",
+        latitude=40.7128,
+        longitude=-74.0060,
+        timezone="America/New_York",
+    )
+    ny_fresh = fresh_ist.model_copy(update={"location": ny_loc, "observation_time": "2026-12-13T07:00"})
+    assert engine.assess(ny_fresh, profile).is_stale is False
+
+    # 4. timezone="auto" resolved by OpenMeteoAirQualityService propagates internal tz metadata cleanly
+    auto_loc = LocationOption(
+        id="auto-loc",
+        name="Auto City",
+        country="India",
+        latitude=22.5726,
+        longitude=88.3639,
+        timezone="auto",
+    )
+    aq_service = OpenMeteoAirQualityService(settings, now_fn=lambda: fixed_now)
+    auto_payload = {
+        "timezone": "Asia/Kolkata",
+        "utc_offset_seconds": 19800,
+        "current": {"time": "2026-12-13T17:00", "us_aqi": 70, "pm2_5": 22.0},
+        "hourly": {"time": ["2026-12-13T17:00"], "us_aqi": [70], "pm2_5": [22.0]},
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, json=auto_payload))
+    ) as client:
+        auto_aq = await aq_service.get_air_quality(auto_loc, client=client)
+
+    assert auto_aq.is_stale is False
+    auto_assessment = engine.assess(auto_aq, profile)
+    assert auto_assessment.is_stale is False
+    # Serialized JSON schema remains strictly unchanged (no private attributes leaked)
+    assert "_resolved_timezone_name" not in auto_aq.model_dump()
+    assert "_resolved_utc_offset_seconds" not in auto_aq.model_dump()
 
 
 # ---------------------------------------------------------------------------

@@ -7,7 +7,7 @@ independent of Gemini and generates deterministic rule-based fallback responses.
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Iterable
+from typing import Callable, Iterable
 
 from app.core.config import Settings
 from app.schemas.air_quality import (
@@ -28,6 +28,12 @@ from app.schemas.assistant import (
     RiskLevel,
 )
 from app.schemas.family import CommuteMethod, FamilyProfile, SensitivityLevel, VentilationPreference
+from app.services.open_meteo import (
+    classify_us_aqi,
+    evaluate_observation_staleness,
+    resolve_observation_tzinfo,
+    round_aqi_value,
+)
 
 _RISK_ORDER: dict[RiskLevel, int] = {
     RiskLevel.UNKNOWN: 0,
@@ -46,49 +52,52 @@ def _max_risk(levels: Iterable[RiskLevel]) -> RiskLevel:
 
 def classify_european_aqi(eaqi: float | None) -> str:
     """Map Open-Meteo European AQI (EAQI) numeric value to official EEA bands."""
-    if eaqi is None:
+    rounded = round_aqi_value(eaqi)
+    if rounded is None:
         return "Unavailable"
-    if eaqi <= 20:
+    if rounded <= 20:
         return "Good"
-    if eaqi <= 40:
+    if rounded <= 40:
         return "Fair"
-    if eaqi <= 60:
+    if rounded <= 60:
         return "Moderate"
-    if eaqi <= 80:
+    if rounded <= 80:
         return "Poor"
-    if eaqi <= 100:
+    if rounded <= 100:
         return "Very Poor"
     return "Extremely Poor"
 
 
 def _risk_from_us_aqi(us_aqi: float | None) -> RiskLevel:
-    if us_aqi is None:
+    rounded = round_aqi_value(us_aqi)
+    if rounded is None:
         return RiskLevel.UNKNOWN
-    if us_aqi <= 50:
+    if rounded <= 50:
         return RiskLevel.LOW
-    if us_aqi <= 100:
+    if rounded <= 100:
         return RiskLevel.MODERATE
-    if us_aqi <= 150:
+    if rounded <= 150:
         return RiskLevel.SENSITIVE_CAUTION
-    if us_aqi <= 200:
+    if rounded <= 200:
         return RiskLevel.HIGH
-    if us_aqi <= 300:
+    if rounded <= 300:
         return RiskLevel.VERY_HIGH
     return RiskLevel.HAZARDOUS
 
 
 def _risk_from_european_aqi(eaqi: float | None) -> RiskLevel:
-    if eaqi is None:
+    rounded = round_aqi_value(eaqi)
+    if rounded is None:
         return RiskLevel.UNKNOWN
-    if eaqi <= 20:
+    if rounded <= 20:
         return RiskLevel.LOW
-    if eaqi <= 40:
+    if rounded <= 40:
         return RiskLevel.MODERATE
-    if eaqi <= 60:
+    if rounded <= 60:
         return RiskLevel.SENSITIVE_CAUTION
-    if eaqi <= 80:
+    if rounded <= 80:
         return RiskLevel.HIGH
-    if eaqi <= 100:
+    if rounded <= 100:
         return RiskLevel.VERY_HIGH
     return RiskLevel.HAZARDOUS
 
@@ -155,40 +164,38 @@ def _risk_from_pollutants(pollutants: list[PollutantReading]) -> RiskLevel:
 def _check_observation_staleness(
     air_quality: AirQualityOverviewResponse,
     settings: Settings,
+    now: datetime | None = None,
 ) -> tuple[bool, str | None]:
-    """Detect staleness from cache metadata or aged observation_time."""
+    """Detect staleness from cache metadata or aged/missing observation_time."""
     if air_quality.is_stale:
-        return True, air_quality.stale_reason or "Cached telemetry exceeded freshness threshold."
+        return True, air_quality.stale_reason or "Telemetry exceeded freshness threshold."
+
+    reference_now = now or datetime.now(timezone.utc)
+    if reference_now.tzinfo is None:
+        reference_now = reference_now.replace(tzinfo=timezone.utc)
 
     if air_quality.fetched_at is not None:
         fetched = air_quality.fetched_at
         if fetched.tzinfo is None:
             fetched = fetched.replace(tzinfo=timezone.utc)
-        age_seconds = (datetime.now(timezone.utc) - fetched).total_seconds()
+        age_seconds = (reference_now - fetched).total_seconds()
         if age_seconds > settings.air_quality_stale_warning_seconds and air_quality.data_status == DataStatus.CACHED:
             return True, f"Cached telemetry is {int(age_seconds // 60)} minutes old."
 
-    if air_quality.observation_time and air_quality.data_status != DataStatus.UNAVAILABLE:
-        try:
-            obs_str = air_quality.observation_time.replace("Z", "+00:00")
-            obs_dt = datetime.fromisoformat(obs_str)
-            if obs_dt.tzinfo is None:
-                # Open-Meteo local timestamps lack offset; compare conservatively only if > 24h off UTC
-                obs_utc = obs_dt.replace(tzinfo=timezone.utc)
-                diff_minutes = (datetime.now(timezone.utc) - obs_utc).total_seconds() / 60.0
-                if diff_minutes > max(1440, settings.air_quality_observation_stale_minutes):
-                    return True, (
-                        f"Observation timestamp ({air_quality.observation_time}) appears outdated."
-                    )
-            else:
-                diff_minutes = (datetime.now(timezone.utc) - obs_dt.astimezone(timezone.utc)).total_seconds() / 60.0
-                if diff_minutes > settings.air_quality_observation_stale_minutes:
-                    return True, (
-                        f"Environmental reading is {int(diff_minutes)} minutes old "
-                        f"(threshold: {settings.air_quality_observation_stale_minutes} min)."
-                    )
-        except ValueError:
-            pass
+    if air_quality.data_status != DataStatus.UNAVAILABLE:
+        resolved_tz = resolve_observation_tzinfo(
+            location_timezone=air_quality.location.timezone,
+            payload_timezone=air_quality._resolved_timezone_name,
+            utc_offset_seconds=air_quality._resolved_utc_offset_seconds,
+        )
+        obs_is_stale, obs_stale_reason = evaluate_observation_staleness(
+            observation_time=air_quality.observation_time,
+            reference_time=reference_now,
+            stale_minutes=settings.air_quality_observation_stale_minutes,
+            default_tz=resolved_tz,
+        )
+        if obs_is_stale:
+            return True, obs_stale_reason
 
     return False, None
 
@@ -247,8 +254,13 @@ class DecisionAssessment:
 class DeterministicDecisionEngine:
     """Evaluates air quality and household vulnerability with zero LLM dependency."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        now_fn: Callable[[], datetime] | None = None,
+    ) -> None:
         self._settings = settings
+        self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
 
     def assess(
         self,
@@ -263,7 +275,9 @@ class DeterministicDecisionEngine:
             or any(p.value is not None for p in air_quality.pollutants)
         )
 
-        is_stale, stale_reason = _check_observation_staleness(air_quality, self._settings)
+        is_stale, stale_reason = _check_observation_staleness(
+            air_quality, self._settings, now=self._now_fn()
+        )
 
         us_risk = _risk_from_us_aqi(air_quality.us_aqi)
         eaqi_risk = _risk_from_european_aqi(air_quality.european_aqi)
@@ -476,6 +490,10 @@ class DeterministicDecisionEngine:
             f"Well-fitted N95/KN95 mask advisory: {'recommended outdoors' if mask_recommended else 'optional/not currently required'}",
             "Never claim masks or purifiers eliminate 100% of exposure; never claim houseplants remove indoor air pollution; never diagnose or prescribe treatment.",
         ]
+        if is_stale:
+            safety_rules_summary.append(
+                "Telemetry staleness warning: readings are stale or lack verified freshness; do not present them as confirmed current conditions."
+            )
 
         return DecisionAssessment(
             risk_level=effective_risk,
@@ -514,15 +532,18 @@ class DeterministicDecisionEngine:
 
         # Build clear scale-separated reading snippet
         scale_parts: list[str] = []
-        if air_quality.us_aqi is not None:
-            scale_parts.append(f"US AQI {int(round(air_quality.us_aqi))} ({air_quality.aqi_category})")
+        rounded_us_aqi = round_aqi_value(air_quality.us_aqi)
+        if rounded_us_aqi is not None:
+            us_category = classify_us_aqi(air_quality.us_aqi)
+            scale_parts.append(f"US AQI {rounded_us_aqi} ({us_category})")
         if air_quality.indian_aqi.aqi is not None:
             scale_parts.append(
                 f"Indian CPCB AQI {air_quality.indian_aqi.aqi} ({air_quality.indian_aqi.category})"
             )
-        if air_quality.european_aqi is not None:
+        rounded_eaqi = round_aqi_value(air_quality.european_aqi)
+        if rounded_eaqi is not None:
             scale_parts.append(
-                f"European AQI {int(round(air_quality.european_aqi))} ({classify_european_aqi(air_quality.european_aqi)})"
+                f"European AQI {rounded_eaqi} ({classify_european_aqi(air_quality.european_aqi)})"
             )
         if pm25 is not None:
             scale_parts.append(f"PM2.5 {pm25} μg/m³")
@@ -582,6 +603,11 @@ class DeterministicDecisionEngine:
                     if risk in (RiskLevel.SENSITIVE_CAUTION, RiskLevel.HIGH, RiskLevel.VERY_HIGH, RiskLevel.HAZARDOUS)
                     else "Normal routines are broadly suitable with standard traffic-corridor awareness."
                 )
+            )
+        if assessment.is_stale and assessment.air_quality_available:
+            summary = (
+                f"Stale telemetry notice ({assessment.stale_reason or 'readings may be outdated'}): "
+                f"verify current local conditions before relying on these figures. {summary}"
             )
 
         recommendations: list[RecommendationItem] = []

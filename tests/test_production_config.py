@@ -9,6 +9,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.core.config import Settings, get_settings
+from app.core.dependencies import get_decision_engine, get_gemini_service
 from app.main import create_app
 
 
@@ -38,6 +39,8 @@ def test_health_endpoints_work_without_gemini_api_key(monkeypatch) -> None:
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("GEMINI_API_KEY", "")
     get_settings.cache_clear()
+    get_decision_engine.cache_clear()
+    get_gemini_service.cache_clear()
 
     try:
         prod_app = create_app()
@@ -57,6 +60,8 @@ def test_health_endpoints_work_without_gemini_api_key(monkeypatch) -> None:
         assert assistant_body["gemini_configured"] is False
         assert assistant_body["fallback_mode_available"] is True
     finally:
+        get_gemini_service.cache_clear()
+        get_decision_engine.cache_clear()
         get_settings.cache_clear()
 
 

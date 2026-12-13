@@ -11,6 +11,7 @@ import {
   ShieldCheck,
   Sun,
 } from "lucide-react";
+import { formatAqiScaleDisplay } from "../../utils/airQuality";
 
 const PRIORITY_STYLES = {
   high: {
@@ -38,15 +39,15 @@ const RISK_STYLES = {
 };
 
 function AqiPill({ scale }) {
-  if (!scale) return null;
-  const available = scale.status !== "unavailable" && scale.value !== null && scale.value !== undefined;
+  const displayValue = formatAqiScaleDisplay(scale);
+  if (!displayValue) return null;
   return (
     <div className="rounded-xl border border-mist-200 bg-mist-50/70 px-3 py-2">
       <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
         {scale.standard_name}
       </p>
       <p className="mt-0.5 text-sm font-bold text-slate-900">
-        {available ? `${scale.value} · ${scale.category}` : "Unavailable"}
+        {displayValue}
       </p>
       {scale.prominent_pollutant && (
         <p className="text-[11px] text-slate-600">

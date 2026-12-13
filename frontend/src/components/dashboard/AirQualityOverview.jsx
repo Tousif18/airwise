@@ -24,6 +24,7 @@ import {
   getAqiAppearance,
   getCpcbAqiAppearance,
   getValueKindMeta,
+  roundAqiValue,
 } from "../../utils/airQuality";
 import { classifyTelemetryFeedback } from "../../utils/requestControl";
 
@@ -31,6 +32,8 @@ function TrendTooltip({ active, payload, label }) {
   if (!active || !payload || payload.length === 0) return null;
   const row = payload[0]?.payload;
   const kindMeta = getValueKindMeta(row?.valueKind);
+
+  const roundedTooltipUsAqi = roundAqiValue(row?.usAqi);
 
   return (
     <div className="rounded-xl border border-mist-200 bg-white px-3 py-2 text-xs shadow-md">
@@ -46,9 +49,9 @@ function TrendTooltip({ active, payload, label }) {
             PM2.5: <strong className="text-pine-800">{row.pm25} μg/m³</strong>
           </p>
         )}
-        {row?.usAqi !== null && row?.usAqi !== undefined && (
+        {roundedTooltipUsAqi !== null && (
           <p className="text-slate-700">
-            US AQI: <strong className="text-amber-700">{Math.round(row.usAqi)}</strong>
+            US AQI: <strong className="text-amber-700">{roundedTooltipUsAqi}</strong>
           </p>
         )}
       </div>
@@ -111,6 +114,7 @@ export default function AirQualityOverview({
     observation_time: observationTime,
     us_aqi: usAqi,
     european_aqi: europeanAqi,
+    aqi_category: usAqiCategory,
     indian_aqi: indianAqi,
     fetched_at: fetchedAt,
     cached_at: cachedAt,
@@ -123,7 +127,9 @@ export default function AirQualityOverview({
     source,
   } = airQuality;
 
-  const usAppearance = getAqiAppearance(usAqi, dataStatus);
+  const roundedUsAqi = roundAqiValue(usAqi);
+  const roundedEuropeanAqi = roundAqiValue(europeanAqi);
+  const usAppearance = getAqiAppearance(usAqi, dataStatus, usAqiCategory);
   const cpcbAppearance = getCpcbAqiAppearance(indianAqi?.aqi, indianAqi?.status);
   const telemetryMeta = getValueKindMeta(telemetryKind);
 
@@ -152,7 +158,9 @@ export default function AirQualityOverview({
 
   const isCpcbUnavailable =
     !indianAqi || indianAqi.status === "unavailable" || indianAqi.aqi === null;
-  const isUsUnavailable = dataStatus === "unavailable" || usAqi === null;
+  const isUsUnavailable = dataStatus === "unavailable" || roundedUsAqi === null;
+  const isEuropeanUnavailable =
+    dataStatus === "unavailable" || roundedEuropeanAqi === null;
   const feedback = classifyTelemetryFeedback({
     airQuality,
     error: error ? { message: error } : null,
@@ -327,7 +335,7 @@ export default function AirQualityOverview({
                   isUsUnavailable ? "text-slate-400" : "text-slate-900"
                 }`}
               >
-                {isUsUnavailable ? "Unavailable" : Math.round(usAqi)}
+                {isUsUnavailable ? "Unavailable" : roundedUsAqi}
               </p>
               <p className="text-[11px] text-slate-500">US EPA Scale · Open-Meteo</p>
             </div>
@@ -343,14 +351,12 @@ export default function AirQualityOverview({
               </div>
               <p
                 className={`mt-1.5 font-display text-2xl font-bold ${
-                  europeanAqi === null || europeanAqi === undefined
+                  isEuropeanUnavailable
                     ? "text-slate-400"
                     : "text-slate-900"
                 }`}
               >
-                {europeanAqi !== null && europeanAqi !== undefined
-                  ? Math.round(europeanAqi)
-                  : "Unavailable"}
+                {!isEuropeanUnavailable ? roundedEuropeanAqi : "Unavailable"}
               </p>
               <p className="text-[11px] text-slate-500">EU Index · Open-Meteo</p>
             </div>

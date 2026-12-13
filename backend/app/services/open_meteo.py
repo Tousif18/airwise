@@ -2,12 +2,15 @@
 
 import asyncio
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from email.utils import parsedate_to_datetime
+import logging
 import math
 import random
-from typing import Any
+from typing import Any, Callable
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import httpx
+from pydantic import ValidationError
 
 from app.core.config import Settings
 from app.schemas.air_quality import (
@@ -21,6 +24,19 @@ from app.schemas.air_quality import (
 )
 from app.services.cache import AsyncRequestCoalescer, TTLCache
 from app.services.cpcb_aqi import compute_cpcb_aqi_from_hourly
+
+logger = logging.getLogger(__name__)
+
+_HOURLY_SERIES_KEYS: tuple[str, ...] = (
+    "time",
+    "pm2_5",
+    "pm10",
+    "nitrogen_dioxide",
+    "ozone",
+    "carbon_monoxide",
+    "sulphur_dioxide",
+    "us_aqi",
+)
 
 POLLUTANT_SPECS: list[dict[str, Any]] = [
     {
@@ -123,19 +139,39 @@ def parse_retry_after_seconds(header_value: str | None) -> int | None:
         return None
 
 
+def round_aqi_value(value: float | int | None) -> int | None:
+    """Round a finite, non-negative AQI value half-up to an integer.
+
+    Uses ``int(math.floor(value + 0.5))`` so backend classification, risk
+    mapping, and fallback text match JavaScript ``Math.round()`` on every
+    category boundary while keeping ingested two-decimal floats intact.
+    Returns ``None`` for ``None``, booleans, non-finite values, or negatives.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(numeric) or numeric < 0:
+        return None
+    return int(math.floor(numeric + 0.5))
+
+
 def classify_us_aqi(us_aqi: float | None) -> str:
     """Map US AQI numeric value to standard EPA category label."""
-    if us_aqi is None:
+    rounded = round_aqi_value(us_aqi)
+    if rounded is None:
         return "Unavailable"
-    if us_aqi <= 50:
+    if rounded <= 50:
         return "Good"
-    if us_aqi <= 100:
+    if rounded <= 100:
         return "Moderate"
-    if us_aqi <= 150:
+    if rounded <= 150:
         return "Unhealthy for Sensitive Groups"
-    if us_aqi <= 200:
+    if rounded <= 200:
         return "Unhealthy"
-    if us_aqi <= 300:
+    if rounded <= 300:
         return "Very Unhealthy"
     return "Hazardous"
 
@@ -202,49 +238,339 @@ def _build_unavailable_response(
     )
 
 
-def _find_past_slice_end(times: list[Any], observation_time: str | None) -> int:
-    """Return index immediately after the latest hourly slot <= observation_time."""
-    if not times:
+def resolve_observation_tzinfo(
+    *,
+    location_timezone: str | None = None,
+    payload_timezone: str | None = None,
+    utc_offset_seconds: Any = None,
+) -> tzinfo | None:
+    """Resolve tzinfo from Open-Meteo payload metadata or configured IANA timezone."""
+    for candidate in (payload_timezone,):
+        if isinstance(candidate, str):
+            cleaned = candidate.strip()
+            if cleaned and cleaned.lower() != "auto":
+                try:
+                    return ZoneInfo(cleaned)
+                except (ZoneInfoNotFoundError, ValueError):
+                    pass
+
+    if (
+        utc_offset_seconds is not None
+        and not isinstance(utc_offset_seconds, bool)
+        and isinstance(utc_offset_seconds, (int, float))
+        and math.isfinite(utc_offset_seconds)
+    ):
+        offset_float = float(utc_offset_seconds)
+        if -86400.0 < offset_float < 86400.0:
+            try:
+                delta = timedelta(seconds=offset_float)
+                if -timedelta(hours=24) < delta < timedelta(hours=24):
+                    return timezone(delta)
+            except (OverflowError, ValueError):
+                logger.warning("Failed to construct timezone from Open-Meteo utc_offset_seconds")
+        else:
+            logger.warning("Ignoring out-of-range Open-Meteo utc_offset_seconds")
+
+    if isinstance(location_timezone, str):
+        cleaned = location_timezone.strip()
+        if cleaned and cleaned.lower() != "auto":
+            try:
+                return ZoneInfo(cleaned)
+            except (ZoneInfoNotFoundError, ValueError):
+                return None
+
+    return None
+
+
+# Small clock-skew tolerance for observation timestamps slightly ahead of reference time.
+DEFAULT_OBSERVATION_FUTURE_TOLERANCE_MINUTES: int = 5
+
+
+def _resolve_naive_local_datetime(
+    naive_dt: datetime,
+    tz: tzinfo,
+) -> tuple[datetime | None, str | None]:
+    """Convert naive local datetime to UTC, rejecting ambiguous or nonexistent DST times."""
+    dt0 = naive_dt.replace(tzinfo=tz, fold=0)
+    dt1 = naive_dt.replace(tzinfo=tz, fold=1)
+    utc0 = dt0.astimezone(timezone.utc)
+    utc1 = dt1.astimezone(timezone.utc)
+
+    # Nonexistent local time (DST spring-forward gap): round-trip shifts wall-clock time.
+    if (
+        utc0.astimezone(tz).replace(tzinfo=None) != naive_dt
+        or utc1.astimezone(tz).replace(tzinfo=None) != naive_dt
+    ):
+        return None, "nonexistent"
+
+    # Ambiguous local time (DST fall-back fold): fold=0 and fold=1 map to distinct UTC instants.
+    if utc0 != utc1:
+        return None, "ambiguous"
+
+    return utc0, None
+
+
+def parse_open_meteo_timestamp(
+    value: Any,
+    default_tz: tzinfo | None = None,
+) -> datetime | None:
+    """Parse an ISO timestamp to UTC datetime using default_tz for naive values."""
+    if value is None or isinstance(value, bool):
+        return None
+    cleaned = str(value).strip()
+    if not cleaned:
+        return None
+    if cleaned.endswith(("Z", "z")):
+        cleaned = f"{cleaned[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        return parsed.astimezone(timezone.utc)
+    if default_tz is None:
+        return None
+    resolved, _ = _resolve_naive_local_datetime(parsed, default_tz)
+    return resolved
+
+
+def evaluate_observation_staleness(
+    *,
+    observation_time: str | None,
+    reference_time: datetime,
+    stale_minutes: int,
+    default_tz: tzinfo | None = None,
+    future_tolerance_minutes: int = DEFAULT_OBSERVATION_FUTURE_TOLERANCE_MINUTES,
+) -> tuple[bool, str | None]:
+    """Evaluate whether an observation timestamp is stale, implausibly future, missing, or unresolvable."""
+    if not observation_time or not str(observation_time).strip():
+        return (
+            True,
+            "Observation timestamp is missing; current freshness cannot be verified.",
+        )
+
+    cleaned = str(observation_time).strip()
+    normalized = f"{cleaned[:-1]}+00:00" if cleaned.endswith(("Z", "z")) else cleaned
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return (
+            True,
+            f"Observation timestamp ({observation_time}) is invalid; freshness cannot be verified.",
+        )
+
+    if parsed.tzinfo is None:
+        if default_tz is None:
+            return (
+                True,
+                f"Observation timestamp ({observation_time}) lacks a resolvable timezone; freshness cannot be verified.",
+            )
+        obs_utc, dst_issue = _resolve_naive_local_datetime(parsed, default_tz)
+        if obs_utc is None:
+            return (
+                True,
+                f"Observation timestamp ({observation_time}) is {dst_issue} in local timezone; freshness cannot be verified.",
+            )
+    else:
+        obs_utc = parsed.astimezone(timezone.utc)
+
+    ref_utc = (
+        reference_time.replace(tzinfo=timezone.utc)
+        if reference_time.tzinfo is None
+        else reference_time.astimezone(timezone.utc)
+    )
+    age_minutes = (ref_utc - obs_utc).total_seconds() / 60.0
+    tolerance = max(0, future_tolerance_minutes)
+    if age_minutes < -tolerance:
+        return (
+            True,
+            f"Observation timestamp ({observation_time}) is {int(math.ceil(-age_minutes))} minutes "
+            f"in the future (tolerance: {tolerance} min); freshness cannot be verified.",
+        )
+
+    threshold = max(1, stale_minutes)
+    if age_minutes > threshold:
+        return (
+            True,
+            f"Observation timestamp ({observation_time}) is {int(age_minutes)} minutes old "
+            f"(threshold: {threshold} min).",
+        )
+    return False, None
+
+
+def _find_past_slice_end(
+    times: list[Any],
+    observation_time: str | None,
+    default_tz: tzinfo | None = None,
+) -> int:
+    """Return contiguous historical/current prefix length where hourly slots <= observation_time.
+
+    Validates observation_time first; returns 0 if it is missing, invalid, ambiguous,
+    nonexistent, or timezone-unresolvable. Iterates hourly timestamps in strictly
+    increasing chronological order and stops at the first unresolvable, duplicate,
+    out-of-order, or future slot, preserving all valid preceding entries.
+    """
+    if not times or not observation_time:
         return 0
-    if not observation_time:
-        return len(times)
+
+    obs_dt = parse_open_meteo_timestamp(observation_time, default_tz=default_tz)
+    if obs_dt is None:
+        return 0
+
     end_idx = 0
+    prev_ts_dt: datetime | None = None
     for idx, ts in enumerate(times):
-        if str(ts) <= observation_time:
+        ts_dt = parse_open_meteo_timestamp(ts, default_tz=default_tz)
+        if ts_dt is None:
+            break
+        if prev_ts_dt is not None and ts_dt <= prev_ts_dt:
+            break
+        if ts_dt <= obs_dt:
             end_idx = idx + 1
+            prev_ts_dt = ts_dt
         else:
             break
-    return end_idx if end_idx > 0 else len(times)
+    return end_idx
+
+
+def _validate_open_meteo_sections(
+    payload: Any,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Validate Open-Meteo payload root and top-level sections before indexing."""
+    if not isinstance(payload, dict):
+        logger.warning(
+            "Open-Meteo air-quality payload has non-object root (%s)",
+            type(payload).__name__,
+        )
+        raise OpenMeteoUpstreamError(
+            "Air-quality data is temporarily unavailable due to an invalid provider response.",
+            error_code="invalid_upstream_payload",
+        )
+
+    if payload.get("error") is True:
+        logger.warning("Open-Meteo air-quality payload reported an upstream error object")
+        raise OpenMeteoUpstreamError(
+            "Air-quality data is temporarily unavailable due to an invalid provider response.",
+            error_code="invalid_upstream_payload",
+        )
+
+    raw_current = payload.get("current")
+    if raw_current is not None and not isinstance(raw_current, dict):
+        logger.warning(
+            "Open-Meteo air-quality 'current' section is not an object (%s)",
+            type(raw_current).__name__,
+        )
+        raise OpenMeteoUpstreamError(
+            "Air-quality data is temporarily unavailable due to an invalid provider response.",
+            error_code="invalid_upstream_payload",
+        )
+
+    raw_units = payload.get("current_units")
+    if raw_units is not None and not isinstance(raw_units, dict):
+        logger.warning(
+            "Open-Meteo air-quality 'current_units' section is not an object (%s)",
+            type(raw_units).__name__,
+        )
+        raise OpenMeteoUpstreamError(
+            "Air-quality data is temporarily unavailable due to an invalid provider response.",
+            error_code="invalid_upstream_payload",
+        )
+
+    raw_hourly = payload.get("hourly")
+    if raw_hourly is not None and not isinstance(raw_hourly, dict):
+        logger.warning(
+            "Open-Meteo air-quality 'hourly' section is not an object (%s)",
+            type(raw_hourly).__name__,
+        )
+        raise OpenMeteoUpstreamError(
+            "Air-quality data is temporarily unavailable due to an invalid provider response.",
+            error_code="invalid_upstream_payload",
+        )
+
+    hourly = raw_hourly if raw_hourly is not None else {}
+    for field_name in _HOURLY_SERIES_KEYS:
+        series = hourly.get(field_name)
+        if series is not None and not isinstance(series, list):
+            logger.warning(
+                "Open-Meteo air-quality hourly['%s'] is not a list (%s)",
+                field_name,
+                type(series).__name__,
+            )
+            raise OpenMeteoUpstreamError(
+                "Air-quality data is temporarily unavailable due to an invalid provider response.",
+                error_code="invalid_upstream_payload",
+            )
+
+    return (
+        raw_current if raw_current is not None else {},
+        raw_units if raw_units is not None else {},
+        hourly,
+    )
 
 
 def _parse_open_meteo_payload(
     payload: dict[str, Any],
     location: LocationOption,
     fetched_at: datetime,
+    observation_stale_minutes: int = 180,
 ) -> AirQualityOverviewResponse:
     """Transform Open-Meteo JSON into AirWise overview response with CPCB AQI."""
-    current = payload.get("current") or {}
-    current_units = payload.get("current_units") or {}
-    hourly = payload.get("hourly") or {}
+    current, current_units, hourly = _validate_open_meteo_sections(payload)
 
-    observation_time = str(current["time"]) if current.get("time") else None
+    payload_timezone = payload.get("timezone")
+    raw_utc_offset = payload.get("utc_offset_seconds")
+    resolved_utc_offset: int | float | None = None
+    if (
+        raw_utc_offset is not None
+        and not isinstance(raw_utc_offset, bool)
+        and isinstance(raw_utc_offset, (int, float))
+        and math.isfinite(raw_utc_offset)
+    ):
+        offset_float = float(raw_utc_offset)
+        if -86400.0 < offset_float < 86400.0:
+            resolved_utc_offset = raw_utc_offset
+        else:
+            logger.warning("Ignoring out-of-range Open-Meteo utc_offset_seconds")
+    resolved_tz = resolve_observation_tzinfo(
+        location_timezone=location.timezone,
+        payload_timezone=payload_timezone if isinstance(payload_timezone, str) else None,
+        utc_offset_seconds=resolved_utc_offset,
+    )
+
+    raw_obs_time = current.get("time")
+    if raw_obs_time is not None and not isinstance(raw_obs_time, str):
+        logger.warning(
+            "Open-Meteo air-quality current['time'] has unexpected type (%s)",
+            type(raw_obs_time).__name__,
+        )
+    observation_time = (
+        raw_obs_time.strip()
+        if isinstance(raw_obs_time, str) and raw_obs_time.strip()
+        else None
+    )
     us_aqi = _to_float_or_none(current.get("us_aqi"))
     european_aqi = _to_float_or_none(current.get("european_aqi"))
 
-    times = [str(ts) for ts in (hourly.get("time") or [])]
-    past_slice_end = _find_past_slice_end(times, observation_time)
+    raw_times = hourly.get("time") or []
+    times = [ts if isinstance(ts, str) else "" for ts in raw_times]
+    past_slice_end = _find_past_slice_end(
+        times, observation_time, default_tz=resolved_tz
+    )
 
-    hourly_series: dict[str, list[float | None]] = {
-        key: [_to_float_or_none(v) for v in (hourly.get(key) or [])]
-        for key in (
-            "pm2_5",
-            "pm10",
-            "nitrogen_dioxide",
-            "ozone",
-            "carbon_monoxide",
-            "sulphur_dioxide",
-        )
-    }
+    hourly_series: dict[str, list[float | None]] = {}
+    for key in (
+        "pm2_5",
+        "pm10",
+        "nitrogen_dioxide",
+        "ozone",
+        "carbon_monoxide",
+        "sulphur_dioxide",
+    ):
+        raw_series = hourly.get(key) or []
+        hourly_series[key] = [
+            _to_float_or_none(raw_series[idx]) if idx < len(raw_series) else None
+            for idx in range(len(times))
+        ]
 
     indian_aqi = compute_cpcb_aqi_from_hourly(
         hourly_series=hourly_series,
@@ -252,6 +578,15 @@ def _parse_open_meteo_payload(
         data_status=DataStatus.LIVE,
         value_kind=ValueKind.ESTIMATED,
     )
+    if indian_aqi.aqi is None and times and past_slice_end == 0:
+        reason = (
+            "Indian CPCB AQI unavailable: observation timestamp is missing or ambiguous, "
+            "so historical averaging windows cannot be isolated from forecast hours."
+            if not observation_time
+            or parse_open_meteo_timestamp(observation_time, default_tz=resolved_tz) is None
+            else "Indian CPCB AQI unavailable: no historical or current hourly measurements exist at or before the observation timestamp."
+        )
+        indian_aqi = indian_aqi.model_copy(update={"unavailable_reason": reason})
     sub_index_map = {item.pollutant_key: item for item in indian_aqi.sub_indices}
 
     pollutants: list[PollutantReading] = []
@@ -259,13 +594,19 @@ def _parse_open_meteo_payload(
         key = spec["key"]
         val = _to_float_or_none(current.get(key))
         sub = sub_index_map.get(key)
+        raw_unit = current_units.get(key)
+        unit = (
+            raw_unit.strip()
+            if isinstance(raw_unit, str) and raw_unit.strip()
+            else spec["default_unit"]
+        )
         pollutants.append(
             PollutantReading(
                 key=key,
                 label=spec["label"],
                 formula=spec["formula"],
                 value=val,
-                unit=current_units.get(key) or spec["default_unit"],
+                unit=unit,
                 status=DataStatus.LIVE if val is not None else DataStatus.UNAVAILABLE,
                 value_kind=ValueKind.ESTIMATED,
                 guideline_24h=spec["guideline_24h"],
@@ -288,12 +629,16 @@ def _parse_open_meteo_payload(
         chart_start = max(0, len(times) - 24)
         chart_end = len(times)
 
+    obs_cmp = parse_open_meteo_timestamp(observation_time, default_tz=resolved_tz)
     hourly_trend: list[HourlyTrendPoint] = []
     for idx in range(chart_start, chart_end):
         ts = times[idx]
+        ts_cmp = parse_open_meteo_timestamp(ts, default_tz=resolved_tz)
+        if ts_cmp is None:
+            continue
         kind = (
             ValueKind.FORECAST
-            if observation_time and ts > observation_time
+            if obs_cmp is not None and ts_cmp > obs_cmp
             else ValueKind.ESTIMATED
         )
         hourly_trend.append(
@@ -308,34 +653,69 @@ def _parse_open_meteo_payload(
 
     any_live = us_aqi is not None or any(p.value is not None for p in pollutants)
     overall_status = DataStatus.LIVE if any_live else DataStatus.UNAVAILABLE
+    if any_live:
+        obs_is_stale, obs_stale_reason = evaluate_observation_staleness(
+            observation_time=observation_time,
+            reference_time=fetched_at,
+            stale_minutes=observation_stale_minutes,
+            default_tz=resolved_tz,
+        )
+    else:
+        obs_is_stale, obs_stale_reason = False, None
 
-    return AirQualityOverviewResponse(
-        location=location,
-        data_status=overall_status,
-        telemetry_kind=ValueKind.ESTIMATED,
-        observation_time=observation_time,
-        fetched_at=fetched_at,
-        us_aqi=us_aqi,
-        european_aqi=european_aqi,
-        aqi_category=classify_us_aqi(us_aqi),
-        indian_aqi=indian_aqi
-        if any_live
-        else IndianAQISummary(
-            status=DataStatus.UNAVAILABLE,
-            unavailable_reason="Indian CPCB AQI unavailable: upstream returned empty sensor readings.",
-        ),
-        pollutants=pollutants,
-        hourly_trend=hourly_trend,
-        error_code=None if any_live else "empty_readings",
-        error_detail=None if any_live else "Open-Meteo returned empty sensor readings for this location.",
+    try:
+        response = AirQualityOverviewResponse(
+            location=location,
+            data_status=overall_status,
+            telemetry_kind=ValueKind.ESTIMATED,
+            observation_time=observation_time,
+            fetched_at=fetched_at,
+            is_stale=obs_is_stale,
+            stale_reason=obs_stale_reason,
+            us_aqi=us_aqi,
+            european_aqi=european_aqi,
+            aqi_category=classify_us_aqi(us_aqi),
+            indian_aqi=indian_aqi
+            if any_live
+            else IndianAQISummary(
+                status=DataStatus.UNAVAILABLE,
+                unavailable_reason="Indian CPCB AQI unavailable: upstream returned empty sensor readings.",
+            ),
+            pollutants=pollutants,
+            hourly_trend=hourly_trend,
+            error_code=None if any_live else "empty_readings",
+            error_detail=None if any_live else "Open-Meteo returned empty sensor readings for this location.",
+        )
+    except ValidationError as exc:
+        logger.warning(
+            "Open-Meteo air-quality payload failed schema validation (%s)",
+            type(exc).__name__,
+        )
+        raise OpenMeteoUpstreamError(
+            "Air-quality data is temporarily unavailable due to an invalid provider response.",
+            error_code="invalid_upstream_payload",
+        ) from exc
+    response._resolved_timezone_name = (
+        payload_timezone.strip()
+        if isinstance(payload_timezone, str)
+        and payload_timezone.strip()
+        and payload_timezone.strip().lower() != "auto"
+        else None
     )
+    response._resolved_utc_offset_seconds = resolved_utc_offset
+    return response
 
 
 class OpenMeteoAirQualityService:
     """Service orchestrating live Open-Meteo fetches, coalescing, 429 backoff, and TTL caching."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        now_fn: Callable[[], datetime] | None = None,
+    ) -> None:
         self._settings = settings
+        self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
         self._cache: TTLCache[AirQualityOverviewResponse] = TTLCache(
             ttl_seconds=settings.air_quality_cache_ttl_seconds
         )
@@ -361,22 +741,42 @@ class OpenMeteoAirQualityService:
         retry_after_seconds: int | None = None,
         error_code: str | None = None,
     ) -> AirQualityOverviewResponse:
-        now = datetime.now(timezone.utc)
+        now = self._now_fn()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
         age_seconds = max(0, int((now - entry.cached_at).total_seconds()))
-        is_stale = is_expired_fallback or (
+        cache_is_stale = is_expired_fallback or (
             age_seconds >= self._settings.air_quality_stale_warning_seconds
         )
+        resolved_tz = resolve_observation_tzinfo(
+            location_timezone=location.timezone,
+            payload_timezone=entry.value._resolved_timezone_name,
+            utc_offset_seconds=entry.value._resolved_utc_offset_seconds,
+        )
+        obs_is_stale, obs_stale_reason = evaluate_observation_staleness(
+            observation_time=entry.value.observation_time,
+            reference_time=now,
+            stale_minutes=self._settings.air_quality_observation_stale_minutes,
+            default_tz=resolved_tz,
+        )
+        is_stale = cache_is_stale or obs_is_stale or entry.value.is_stale
         stale_reason: str | None = None
         if is_expired_fallback:
             stale_reason = (
                 f"Live refresh failed; displaying stale cached telemetry "
                 f"({age_seconds // 60}m {age_seconds % 60}s old)."
             )
-        elif is_stale:
+            if obs_is_stale and obs_stale_reason:
+                stale_reason = f"{stale_reason} {obs_stale_reason}"
+        elif obs_is_stale:
+            stale_reason = obs_stale_reason
+        elif cache_is_stale:
             stale_reason = (
                 f"Cached telemetry is {age_seconds // 60} min old. "
                 "Use Refresh Live to request current conditions."
             )
+        elif entry.value.is_stale:
+            stale_reason = entry.value.stale_reason
 
         cached_pollutants = [
             p.model_copy(
@@ -396,7 +796,7 @@ class OpenMeteoAirQualityService:
             }
         )
 
-        return entry.value.model_copy(
+        copied = entry.value.model_copy(
             update={
                 "location": location,
                 "data_status": DataStatus.CACHED,
@@ -412,6 +812,9 @@ class OpenMeteoAirQualityService:
                 "pollutants": cached_pollutants,
             }
         )
+        copied._resolved_timezone_name = entry.value._resolved_timezone_name
+        copied._resolved_utc_offset_seconds = entry.value._resolved_utc_offset_seconds
+        return copied
 
     def _compute_backoff_delay(
         self,
@@ -502,12 +905,27 @@ class OpenMeteoAirQualityService:
                     )
 
                 try:
-                    return response.json()
+                    payload = response.json()
                 except ValueError as exc:
+                    logger.warning(
+                        "Open-Meteo air-quality response was not valid JSON (%s)",
+                        type(exc).__name__,
+                    )
                     raise OpenMeteoUpstreamError(
                         "Air-quality data is temporarily unavailable due to an invalid provider response.",
                         error_code="invalid_upstream_payload",
                     ) from exc
+
+                if not isinstance(payload, dict):
+                    logger.warning(
+                        "Open-Meteo air-quality payload has non-object root (%s)",
+                        type(payload).__name__,
+                    )
+                    raise OpenMeteoUpstreamError(
+                        "Air-quality data is temporarily unavailable due to an invalid provider response.",
+                        error_code="invalid_upstream_payload",
+                    )
+                return payload
 
             raise OpenMeteoUpstreamError(
                 "Open-Meteo Air Quality API retries exhausted.",
@@ -582,6 +1000,15 @@ class OpenMeteoAirQualityService:
 
             try:
                 payload = await self._fetch_payload_with_backoff(params, client=client)
+                fetched_at = self._now_fn()
+                if fetched_at.tzinfo is None:
+                    fetched_at = fetched_at.replace(tzinfo=timezone.utc)
+                parsed = _parse_open_meteo_payload(
+                    payload,
+                    location=location,
+                    fetched_at=fetched_at,
+                    observation_stale_minutes=self._settings.air_quality_observation_stale_minutes,
+                )
             except OpenMeteoUpstreamError as exc:
                 if exc.rate_limited:
                     cooldown = min(
@@ -618,14 +1045,13 @@ class OpenMeteoAirQualityService:
                     error_code=exc.error_code,
                 )
 
-            fetched_at = datetime.now(timezone.utc)
-            parsed = _parse_open_meteo_payload(
-                payload, location=location, fetched_at=fetched_at
-            )
             if parsed.data_status == DataStatus.LIVE:
                 entry = self._cache.set(key, parsed)
                 self._rate_limit_cache.delete(key)
-                return parsed.model_copy(update={"cache_expires_at": entry.expires_at})
+                copied = parsed.model_copy(update={"cache_expires_at": entry.expires_at})
+                copied._resolved_timezone_name = parsed._resolved_timezone_name
+                copied._resolved_utc_offset_seconds = parsed._resolved_utc_offset_seconds
+                return copied
             return parsed
 
         return await self._coalescer.run(key, _execute_fetch)

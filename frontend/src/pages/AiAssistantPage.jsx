@@ -16,6 +16,7 @@ import {
   postAssistantChat,
   postAssistantRecommendations,
 } from "../services/api";
+import { roundAqiValue } from "../utils/airQuality";
 
 const SUGGESTED_QUESTIONS = [
   "Is it a good day for my child to play outdoors?",
@@ -221,7 +222,9 @@ const buildLocationPayload = () => {
               <p className="mt-1 text-xs leading-relaxed text-slate-600">
                 Grounded in {selectedLocation?.name || "selected city"} Open-Meteo telemetry (
                 {airQuality?.data_status || "loading"}
-                {airQuality?.us_aqi != null ? `, US AQI ${Math.round(airQuality.us_aqi)}` : ""}
+                {airQuality?.us_aqi != null && roundAqiValue(airQuality.us_aqi) !== null
+                  ? `, US AQI ${roundAqiValue(airQuality.us_aqi)}`
+                  : ""}
                 {airQuality?.indian_aqi?.aqi != null
                   ? `, CPCB ${airQuality.indian_aqi.aqi}`
                   : ""}

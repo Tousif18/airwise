@@ -21,6 +21,7 @@ import {
   postIndoorRecommendations,
   saveLocalHomeEnvironment,
 } from "../services/api";
+import { roundAqiValue } from "../utils/airQuality";
 
 const CATEGORY_META = {
   pm25_reduction: {
@@ -186,8 +187,8 @@ const buildLocationPayload = () => {
                 </span>{" "}
                 outdoor Open-Meteo telemetry (
                 {airQuality?.data_status || "loading"}
-                {airQuality?.us_aqi != null
-                  ? `, US AQI ${Math.round(airQuality.us_aqi)}`
+                {airQuality?.us_aqi != null && roundAqiValue(airQuality.us_aqi) !== null
+                  ? `, US AQI ${roundAqiValue(airQuality.us_aqi)}`
                   : ""}
                 {airQuality?.indian_aqi?.aqi != null
                   ? `, CPCB ${airQuality.indian_aqi.aqi}`

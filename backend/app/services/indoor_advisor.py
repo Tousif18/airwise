@@ -364,7 +364,13 @@ class IndoorAirAdvisorService:
         )
 
         summary = (
-            f"Rule-based indoor air guide for your {home.room_count}-room {building_label} in {loc}: "
+            (
+                f"Stale outdoor telemetry notice ({assessment.stale_reason or 'readings may be outdated'}): "
+                "verify current outdoor conditions before ventilating. "
+                if assessment.is_stale and assessment.air_quality_available
+                else ""
+            )
+            + f"Rule-based indoor air guide for your {home.room_count}-room {building_label} in {loc}: "
             f"{ventilation_verdict} Because no indoor air sensors are connected, these recommendations combine "
             f"your home setup with outdoor telemetry ({air_quality.data_status.value})."
         )
