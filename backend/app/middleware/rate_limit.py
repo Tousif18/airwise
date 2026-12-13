@@ -1,6 +1,6 @@
+
 """Lightweight in-memory per-client API rate limiting middleware."""
 
-from collections import defaultdict
 from threading import Lock
 from time import monotonic
 
@@ -36,24 +36,43 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
     def _limits_for(self, request: Request) -> list[tuple[str, int]]:
         path = request.url.path
         method = request.method.upper()
+
         if method == "POST" and path in {
             "/api/v1/assistant/chat",
             "/api/v1/assistant/recommendations",
             "/api/v1/indoor/recommendations",
         }:
             return [("ai", self.settings.rate_limit_ai_per_minute)]
+
         if method == "GET" and path == "/api/v1/locations/search":
             return [("search", self.settings.rate_limit_search_per_minute)]
+
         if method == "GET" and path == "/api/v1/air-quality":
-            limits = [("air_quality", self.settings.rate_limit_air_quality_per_minute)]
-            if request.query_params.get("force_refresh", "").lower() in {"1", "true", "yes"}:
-                limits.append(("force_refresh", self.settings.rate_limit_force_refresh_per_minute))
+            limits = [
+                ("air_quality", self.settings.rate_limit_air_quality_per_minute)
+            ]
+
+            if request.query_params.get("force_refresh", "").lower() in {
+                "1",
+                "true",
+                "yes",
+            }:
+                limits.append(
+                    ("force_refresh", self.settings.rate_limit_force_refresh_per_minute)
+                )
+
             return limits
+
         return []
 
-    def _consume(self, client_key: str, bucket: str, limit: int) -> int | None:
+    def _consume_limits(
+        self,
+        client_key: str,
+        limits: list[tuple[str, int]],
+    ) -> int | None:
+        """Atomically check and consume all applicable rate-limit buckets."""
         now = monotonic()
-        key = (client_key, bucket)
+
         with self._lock:
             # Prune expired windows periodically without a background task.
             if len(self._buckets) > 4096:
@@ -62,27 +81,48 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                     for item_key, item in self._buckets.items()
                     if now < item[1]
                 }
-            count, reset_at = self._buckets.get(key, (0, now + self._window_seconds))
-            if now >= reset_at:
-                count, reset_at = 0, now + self._window_seconds
-            if count >= limit:
-                return max(1, int(reset_at - now + 0.999))
-            self._buckets[key] = (count + 1, reset_at)
+
+            pending: list[tuple[tuple[str, str], int, float]] = []
+            retry_after = 0
+
+            # First check every bucket without consuming any quota.
+            for bucket, limit in limits:
+                key = (client_key, bucket)
+                count, reset_at = self._buckets.get(
+                    key, (0, now + self._window_seconds)
+                )
+
+                if now >= reset_at:
+                    count, reset_at = 0, now + self._window_seconds
+
+                if count >= limit:
+                    retry_after = max(
+                        retry_after,
+                        max(1, int(reset_at - now + 0.999)),
+                    )
+
+                pending.append((key, count, reset_at))
+
+            # If any bucket blocks the request, consume nothing.
+            if retry_after:
+                return retry_after
+
+            # All buckets allow the request: consume them together.
+            for key, count, reset_at in pending:
+                self._buckets[key] = (count + 1, reset_at)
+
             return None
 
     async def dispatch(
         self, request: Request, call_next: RequestResponseEndpoint
     ) -> Response:
         limits = self._limits_for(request)
+
         if not limits:
             return await call_next(request)
 
         client_key = self._client_key(request)
-        retry_after = 0
-        for bucket, limit in limits:
-            blocked_for = self._consume(client_key, bucket, limit)
-            if blocked_for is not None:
-                retry_after = max(retry_after, blocked_for)
+        retry_after = self._consume_limits(client_key, limits)
 
         if retry_after:
             return JSONResponse(
@@ -94,4 +134,5 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 },
                 headers={"Retry-After": str(retry_after)},
             )
+
         return await call_next(request)

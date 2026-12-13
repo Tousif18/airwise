@@ -76,3 +76,18 @@ def test_health_endpoint_is_not_rate_limited() -> None:
     client = _client(Settings(rate_limit_ai_per_minute=1))
     for _ in range(3):
         assert client.get("/api/v1/health").status_code == 200
+def test_rejected_force_refresh_does_not_consume_normal_quota() -> None:
+    client = _client(
+        Settings(
+            rate_limit_air_quality_per_minute=2,
+            rate_limit_force_refresh_per_minute=1,
+        )
+    )
+
+    assert client.get("/api/v1/air-quality?force_refresh=true").status_code == 200
+
+    # This request should be rejected by the force-refresh limit.
+    assert client.get("/api/v1/air-quality?force_refresh=true").status_code == 429
+
+    # The rejected request must not have consumed the normal quota.
+    assert client.get("/api/v1/air-quality").status_code == 200
