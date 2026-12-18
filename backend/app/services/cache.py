@@ -85,15 +85,14 @@ class AsyncRequestCoalescer(Generic[T]):
     """Coalesces concurrent identical async calls on the active event loop."""
 
     def __init__(self) -> None:
-        self._loop_tasks: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Task[T]]] = (
-            WeakKeyDictionary()
-        )
+        self._loop_tasks: WeakKeyDictionary[
+            asyncio.AbstractEventLoop, dict[str, asyncio.Task[T]]
+        ] = WeakKeyDictionary()
         self._guard = Lock()
 
     async def run(self, key: str, factory: Callable[[], Awaitable[T]]) -> T:
-        """Execute `factory` once per concurrent key; additional callers await the same task."""
+        """Execute factory once per concurrent key; callers await the same task."""
         loop = asyncio.get_running_loop()
-        created = False
 
         with self._guard:
             tasks = self._loop_tasks.get(loop)
@@ -102,16 +101,21 @@ class AsyncRequestCoalescer(Generic[T]):
                 self._loop_tasks[loop] = tasks
 
             task = tasks.get(key)
+
             if task is None or task.done():
                 task = asyncio.ensure_future(factory())
                 tasks[key] = task
-                created = True
 
-        try:
-            return await asyncio.shield(task)
-        finally:
-            if created:
-                with self._guard:
-                    loop_map = self._loop_tasks.get(loop)
-                    if loop_map is not None and loop_map.get(key) is task:
-                        loop_map.pop(key, None)
+                def cleanup(completed: asyncio.Task[T]) -> None:
+                    try:
+                        completed.exception()
+                    except asyncio.CancelledError:
+                        pass
+
+                    with self._guard:
+                        if tasks.get(key) is completed:
+                            tasks.pop(key, None)
+
+                task.add_done_callback(cleanup)
+
+        return await asyncio.shield(task)

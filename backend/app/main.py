@@ -62,6 +62,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             content={"detail": jsonable_encoder(exc.errors()), "error_code": "validation_error"},
         )
 
+    @app.exception_handler(Exception)
+    async def handle_unhandled_exception(request, exc: Exception) -> JSONResponse:
+        """Return a safe 500 for unhandled errors without exposing internals.
+
+        Never includes the exception message, stack trace, or sensitive data.
+        Correlates with the request ID when available.
+        """
+        response_headers: dict[str, str] = {}
+        request_id = getattr(request.state, "request_id", None)
+        if request_id:
+            response_headers["X-Request-ID"] = request_id
+        return JSONResponse(
+            status_code=500,
+            content={
+                "detail": "Internal server error",
+                "error_code": "internal_server_error",
+            },
+            headers=response_headers,
+        )
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,

@@ -155,16 +155,20 @@ class GeminiAssistantService:
         )
 
     def get_health(self) -> AssistantHealthResponse:
-        """Return assistant readiness without exposing credentials."""
+        """Return assistant readiness without exposing credentials.
+
+        Does not make a live Gemini request; availability is unknown until
+        checked. Deterministic fallback remains available regardless.
+        """
         configured = self._settings.gemini_configured
         return AssistantHealthResponse(
             status="ok",
             gemini_configured=configured,
-            gemini_available=configured,
+            gemini_available=None,
             gemini_model=self._settings.gemini_model,
             fallback_mode_available=True,
             message=(
-                f"Gemini ({self._settings.gemini_model}) is configured with deterministic safety validation and rule-based fallback."
+                f"Gemini ({self._settings.gemini_model}) credentials are configured; live Gemini availability has not been checked. Deterministic safety validation and rule-based fallback remain available."
                 if configured
                 else "GEMINI_API_KEY is not configured; AirWise AI Assistant is operating in deterministic rule-based fallback mode."
             ),
@@ -176,7 +180,7 @@ class GeminiAssistantService:
         return {
             "configured": health.gemini_configured,
             "model": health.gemini_model,
-            "status": "ready" if health.gemini_configured else "fallback_only",
+            "status": "configured" if health.gemini_configured else "fallback_only",
             "message": health.message,
         }
 
@@ -195,58 +199,85 @@ class GeminiAssistantService:
         if client is None:
             raise RuntimeError("GEMINI_API_KEY is not configured.")
 
-        candidate_models = [self._settings.gemini_model, *self._settings.gemini_fallback_models]
-        config = types.GenerateContentConfig(
-            system_instruction=system_instruction,
-            temperature=0.2,
-            response_mime_type="application/json",
-            response_json_schema=schema_cls.model_json_schema(),
-        )
+        try:
+            candidate_models = [
+                self._settings.gemini_model,
+                *self._settings.gemini_fallback_models,
+            ]
+            config = types.GenerateContentConfig(
+                system_instruction=system_instruction,
+                temperature=0.2,
+                response_mime_type="application/json",
+                response_json_schema=schema_cls.model_json_schema(),
+            )
 
-        last_exc: Exception | None = None
-        for idx, model_name in enumerate(candidate_models):
-            try:
-                async def _call(selected_model: str = model_name) -> Any:
-                    return await client.aio.models.generate_content(
-                        model=selected_model,
-                        contents=prompt,
-                        config=config,
+            last_exc: Exception | None = None
+
+            for idx, model_name in enumerate(candidate_models):
+                try:
+                    async def _call(selected_model: str = model_name) -> Any:
+                        return await client.aio.models.generate_content(
+                            model=selected_model,
+                            contents=prompt,
+                            config=config,
+                        )
+
+                    response = await asyncio.wait_for(
+                        _call(),
+                        timeout=self._settings.gemini_timeout_seconds,
                     )
 
-                response = await asyncio.wait_for(
-                    _call(),
-                    timeout=self._settings.gemini_timeout_seconds,
-                )
+                    parsed = getattr(response, "parsed", None)
 
-                parsed = getattr(response, "parsed", None)
-                if isinstance(parsed, schema_cls):
-                    return parsed, model_name
-                if isinstance(parsed, dict):
-                    return schema_cls.model_validate(parsed), model_name
+                    if isinstance(parsed, schema_cls):
+                        return parsed, model_name
 
-                raw_text = getattr(response, "text", None)
-                if not raw_text or not isinstance(raw_text, str):
-                    raise ValueError("Gemini returned an empty response payload.")
-                return schema_cls.model_validate_json(raw_text), model_name
-            except Exception as exc:
-                last_exc = exc
-                api_key = self._settings.gemini_api_key
-                err_code = getattr(exc, "code", None)
-                err_status = getattr(exc, "status", None)
-                logger.warning(
-                    "Gemini call failed (model=%s, type=%s, code=%s, status=%s)",
-                    model_name,
-                    type(exc).__name__,
-                    err_code,
-                    err_status,
-                )
-                has_more = idx < len(candidate_models) - 1
-                if has_more and _is_transient_api_error(exc):
-                    continue
-                raise
+                    if isinstance(parsed, dict):
+                        return schema_cls.model_validate(parsed), model_name
 
-        assert last_exc is not None
-        raise last_exc
+                    raw_text = getattr(response, "text", None)
+                    if not raw_text or not isinstance(raw_text, str):
+                        raise ValueError(
+                            "Gemini returned an empty response payload."
+                        )
+
+                    return schema_cls.model_validate_json(raw_text), model_name
+
+                except Exception as exc:
+                    last_exc = exc
+                    err_code = getattr(exc, "code", None)
+                    err_status = getattr(exc, "status", None)
+
+                    logger.warning(
+                        "Gemini call failed (model=%s, type=%s, code=%s, status=%s)",
+                        model_name,
+                        type(exc).__name__,
+                        err_code,
+                        err_status,
+                    )
+
+                    has_more = idx < len(candidate_models) - 1
+
+                    if has_more and _is_transient_api_error(exc):
+                        continue
+
+                    raise
+
+            assert last_exc is not None
+            raise last_exc
+
+        finally:
+            # Test doubles and custom clients may not expose an async close method.
+            close = getattr(getattr(client, "aio", None), "aclose", None)
+
+            if callable(close):
+                try:
+                    await close()
+                except Exception as cleanup_exc:
+                    logger.warning(
+                        "Gemini client cleanup failed (type=%s)",
+                        type(cleanup_exc).__name__,
+                    )
 
     async def _invoke_gemini(self, context: dict[str, Any]) -> tuple[GeminiGeneratedGuidance, str]:
         """Call Google Gemini async API with structured JSON schema and safety validation."""

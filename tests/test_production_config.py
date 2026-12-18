@@ -123,7 +123,6 @@ def test_cors_accepts_vercel_origins_and_preview_regex(monkeypatch) -> None:
         get_settings.cache_clear()
 
 
-
 def test_liveness_and_readiness_endpoints(monkeypatch) -> None:
     monkeypatch.setattr(
         "app.api.routes.health.get_settings",
@@ -228,3 +227,62 @@ def test_request_logging_does_not_log_request_headers_or_bodies(caplog) -> None:
     assert response.status_code in {400, 413, 422}
     assert secret_marker not in caplog.text
     assert response.headers.get("X-Request-ID")
+
+
+def test_rate_limit_response_includes_correlation_id_and_completion_log(caplog) -> None:
+    settings = Settings(rate_limit_search_per_minute=1)
+    client = TestClient(create_app(settings))
+
+    with caplog.at_level("INFO", logger="airwise.requests"):
+        # This request consumes the quota before FastAPI validates the query.
+        first = client.get("/api/v1/locations/search")
+        second = client.get("/api/v1/locations/search")
+
+    assert first.status_code == 422
+    assert second.status_code == 429
+
+    body = second.json()
+    assert body["error_code"] == "rate_limit_exceeded"
+
+    retry_after = second.headers.get("Retry-After")
+    assert retry_after is not None
+    assert retry_after == str(body["retry_after_seconds"])
+    assert int(retry_after) >= 1
+
+    request_id = second.headers.get("X-Request-ID")
+    assert request_id is not None
+    assert len(request_id) == 32
+
+    # Verify that the SAME completion log record contains both values.
+    assert any(
+        f"request_id={request_id}" in record.getMessage()
+        and "status_code=429" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_unhandled_500_returns_safe_response_with_correlation_id(caplog) -> None:
+    app = create_app()
+
+    @app.get("/_test/raise-runtime-error")
+    async def _raise_runtime_error() -> None:
+        raise RuntimeError("boom secret diagnostic detail")
+
+    client = TestClient(app, raise_server_exceptions=False)
+
+    with caplog.at_level("ERROR", logger="airwise.requests"):
+        response = client.get("/_test/raise-runtime-error")
+
+    assert response.status_code == 500
+    body = response.json()
+    assert body == {
+        "detail": "Internal server error",
+        "error_code": "internal_server_error",
+    }
+    request_id = response.headers.get("X-Request-ID")
+    assert request_id is not None
+    assert len(request_id) == 32
+    assert f"request_id={request_id}" in caplog.text
+    assert "exception_type=RuntimeError" in caplog.text
+    assert "boom secret diagnostic detail" not in response.text
+    assert "boom secret diagnostic detail" not in caplog.text
