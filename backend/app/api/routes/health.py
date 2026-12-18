@@ -6,7 +6,6 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from app.api.query_validation import reject_unknown_query_parameters
-from app.core.config import get_settings
 from app.schemas.errors import ErrorResponse
 from app.schemas.system import HealthResponse, ReadinessResponse
 
@@ -37,7 +36,7 @@ async def liveness_check(request: Request) -> dict[str, str]:
 async def readiness_check(request: Request) -> ReadinessResponse | JSONResponse:
     """Check required local configuration without depending on upstream availability."""
     reject_unknown_query_parameters(request)
-    settings = get_settings()
+    settings = request.app.state.settings
     checks = {
         "open_meteo_air_quality_url": _is_http_url_configured(
             settings.open_meteo_air_quality_url
@@ -66,7 +65,7 @@ async def readiness_check(request: Request) -> ReadinessResponse | JSONResponse:
 async def health_check(request: Request) -> HealthResponse:
     """Return service health and public integration capabilities."""
     reject_unknown_query_parameters(request)
-    settings = get_settings()
+    settings = request.app.state.settings
     return HealthResponse(
         status="ok",
         app_name=settings.app_name,
