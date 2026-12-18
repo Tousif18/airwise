@@ -75,15 +75,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.exception_handler(Exception)
     async def handle_unhandled_exception(request, exc: Exception) -> JSONResponse:
-        """Return a safe 500 for unhandled errors without exposing internals.
+        """Return a safe 500 with correlation and security headers.
 
+        This handler runs in Starlette's outer ServerErrorMiddleware, outside
+        the normal user middleware stack, so it must attach its own headers.
         Never includes the exception message, stack trace, or sensitive data.
-        Correlates with the request ID when available.
         """
-        response_headers: dict[str, str] = {}
+        response_headers = {
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "DENY",
+            "Referrer-Policy": "strict-origin-when-cross-origin",
+        }
         request_id = getattr(request.state, "request_id", None)
         if request_id:
             response_headers["X-Request-ID"] = request_id
+        if request.scope.get("scheme") == "https":
+            response_headers["Strict-Transport-Security"] = "max-age=31536000"
+
         return JSONResponse(
             status_code=500,
             content={
