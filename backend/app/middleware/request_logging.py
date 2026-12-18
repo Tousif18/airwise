@@ -18,6 +18,7 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
         self, request: Request, call_next: RequestResponseEndpoint
     ) -> Response:
         request_id = uuid4().hex
+        request.state.request_id = request_id
         started_at = perf_counter()
         status_code = 500
 

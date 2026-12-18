@@ -198,7 +198,7 @@ class AssistantHealthResponse(BaseModel):
 
     status: str
     gemini_configured: bool
-    gemini_available: bool
+    gemini_available: bool | None = None
     gemini_model: str
     fallback_mode_available: bool = True
     message: str
