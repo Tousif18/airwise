@@ -19,6 +19,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
     instances, use a shared store such as Redis.
     """
 
+    MAX_BUCKETS = 4096
+
     def __init__(self, app, settings: Settings) -> None:
         super().__init__(app)
         self.settings = settings
@@ -69,48 +71,47 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self,
         client_key: str,
         limits: list[tuple[str, int]],
-    ) -> int | None:
-        """Atomically check and consume all applicable rate-limit buckets."""
+    ) -> tuple[int, int] | None:
+        """Atomically consume buckets; return (status, retry-after) when blocked."""
         now = monotonic()
 
         with self._lock:
-            # Prune expired windows periodically without a background task.
-            if len(self._buckets) > 4096:
+            keys = [(client_key, bucket) for bucket, _ in limits]
+            new_keys = [key for key in keys if key not in self._buckets]
+
+            # Reclaim expired entries before a new identity could exceed capacity.
+            if len(self._buckets) + len(new_keys) > self.MAX_BUCKETS:
                 self._buckets = {
-                    item_key: item
-                    for item_key, item in self._buckets.items()
-                    if now < item[1]
+                    key: value for key, value in self._buckets.items()
+                    if now < value[1]
                 }
+                new_keys = [key for key in keys if key not in self._buckets]
 
             pending: list[tuple[tuple[str, str], int, float]] = []
             retry_after = 0
-
-            # First check every bucket without consuming any quota.
             for bucket, limit in limits:
                 key = (client_key, bucket)
                 count, reset_at = self._buckets.get(
                     key, (0, now + self._window_seconds)
                 )
-
                 if now >= reset_at:
                     count, reset_at = 0, now + self._window_seconds
-
                 if count >= limit:
-                    retry_after = max(
-                        retry_after,
-                        max(1, int(reset_at - now + 0.999)),
-                    )
-
+                    retry_after = max(retry_after, max(1, int(reset_at - now + 0.999)))
                 pending.append((key, count, reset_at))
 
-            # If any bucket blocks the request, consume nothing.
             if retry_after:
-                return retry_after
+                return (429, retry_after)
 
-            # All buckets allow the request: consume them together.
+            if len(self._buckets) + len(new_keys) > self.MAX_BUCKETS:
+                earliest_reset = min(
+                    (reset_at for _, reset_at in self._buckets.values()),
+                    default=now + self._window_seconds,
+                )
+                return (503, max(1, int(earliest_reset - now + 0.999)))
+
             for key, count, reset_at in pending:
                 self._buckets[key] = (count + 1, reset_at)
-
             return None
 
     async def dispatch(
@@ -122,14 +123,21 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         client_key = self._client_key(request)
-        retry_after = self._consume_limits(client_key, limits)
+        blocked = self._consume_limits(client_key, limits)
 
-        if retry_after:
+        if blocked:
+            status_code, retry_after = blocked
+            if status_code == 503:
+                detail = "Rate limiting is temporarily at capacity. Please retry shortly."
+                error_code = "rate_limit_capacity_exceeded"
+            else:
+                detail = "Too many requests. Please wait before trying again."
+                error_code = "rate_limit_exceeded"
             return JSONResponse(
-                status_code=429,
+                status_code=status_code,
                 content={
-                    "detail": "Too many requests. Please wait before trying again.",
-                    "error_code": "rate_limit_exceeded",
+                    "detail": detail,
+                    "error_code": error_code,
                     "retry_after_seconds": retry_after,
                 },
                 headers={"Retry-After": str(retry_after)},

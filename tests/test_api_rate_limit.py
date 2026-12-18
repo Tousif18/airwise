@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import sys
+from time import monotonic
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -76,6 +77,8 @@ def test_health_endpoint_is_not_rate_limited() -> None:
     client = _client(Settings(rate_limit_ai_per_minute=1))
     for _ in range(3):
         assert client.get("/api/v1/health").status_code == 200
+
+
 def test_rejected_force_refresh_does_not_consume_normal_quota() -> None:
     client = _client(
         Settings(
@@ -91,3 +94,50 @@ def test_rejected_force_refresh_does_not_consume_normal_quota() -> None:
 
     # The rejected request must not have consumed the normal quota.
     assert client.get("/api/v1/air-quality").status_code == 200
+
+
+
+def test_bucket_capacity_rejects_new_clients_without_evicting_active_quotas() -> None:
+    middleware = RateLimitMiddleware(FastAPI(), Settings())
+    middleware.MAX_BUCKETS = 2
+
+    assert middleware._consume_limits("client-a", [("search", 5)]) is None
+    assert middleware._consume_limits("client-b", [("search", 5)]) is None
+
+    blocked = middleware._consume_limits("client-c", [("search", 5)])
+    assert blocked is not None
+    status_code, retry_after = blocked
+    assert status_code == 503
+    assert retry_after >= 1
+    assert len(middleware._buckets) == 2
+    assert middleware._consume_limits("client-a", [("search", 5)]) is None
+    assert len(middleware._buckets) == 2
+
+
+def test_expired_buckets_are_pruned_to_admit_new_clients() -> None:
+    middleware = RateLimitMiddleware(FastAPI(), Settings())
+    middleware.MAX_BUCKETS = 2
+
+    assert middleware._consume_limits("client-a", [("search", 5)]) is None
+    assert middleware._consume_limits("client-b", [("search", 5)]) is None
+    middleware._buckets[("client-a", "search")] = (1, monotonic() - 1)
+
+    assert middleware._consume_limits("client-c", [("search", 5)]) is None
+    assert len(middleware._buckets) == 2
+    assert ("client-a", "search") not in middleware._buckets
+
+
+def test_capacity_rejection_does_not_consume_any_of_multiple_buckets() -> None:
+    middleware = RateLimitMiddleware(FastAPI(), Settings())
+    middleware.MAX_BUCKETS = 1
+
+    assert middleware._consume_limits("client-a", [("air_quality", 5)]) is None
+    blocked = middleware._consume_limits(
+        "client-b", [("air_quality", 5), ("force_refresh", 1)]
+    )
+
+    assert blocked is not None
+    assert blocked[0] == 503
+    assert len(middleware._buckets) == 1
+    assert ("client-b", "air_quality") not in middleware._buckets
+    assert ("client-b", "force_refresh") not in middleware._buckets
