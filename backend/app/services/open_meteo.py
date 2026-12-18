@@ -729,7 +729,7 @@ class OpenMeteoAirQualityService:
     @staticmethod
     def _cache_key(location: LocationOption) -> str:
         tz = (location.timezone or "auto").strip()
-        return f"{round(location.latitude, 4)}:{round(location.longitude, 4)}:{tz}"
+        return f"{location.latitude.hex()}:{location.longitude.hex()}:{tz}"
 
     def _to_cached_response(
         self,
@@ -815,6 +815,54 @@ class OpenMeteoAirQualityService:
         copied._resolved_timezone_name = entry.value._resolved_timezone_name
         copied._resolved_utc_offset_seconds = entry.value._resolved_utc_offset_seconds
         return copied
+
+    def _stale_fallback_or_unavailable(
+        self,
+        entry: Any,
+        location: LocationOption,
+        *,
+        api_warning: str | None = None,
+        rate_limited: bool = False,
+        retry_after_seconds: int | None = None,
+        error_code: str | None = None,
+    ) -> AirQualityOverviewResponse:
+        """Serve stale telemetry only while its cache age is within the configured limit."""
+        now = self._now_fn()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        cached_at = entry.cached_at
+        if cached_at.tzinfo is None:
+            cached_at = cached_at.replace(tzinfo=timezone.utc)
+        age_seconds = max(0, int((now - cached_at).total_seconds()))
+        max_age_seconds = max(0, self._settings.air_quality_max_stale_age_seconds)
+
+        if age_seconds <= max_age_seconds:
+            return self._to_cached_response(
+                entry,
+                location=location,
+                is_expired_fallback=True,
+                api_warning=api_warning,
+                rate_limited=rate_limited,
+                retry_after_seconds=retry_after_seconds,
+                error_code=error_code,
+            )
+
+        age_minutes = age_seconds // 60
+        max_age_minutes = max_age_seconds // 60
+        detail = (
+            f"Cached air-quality data is too old to display safely "
+            f"({age_minutes} minutes old; maximum allowed stale age is "
+            f"{max_age_minutes} minutes)."
+        )
+        if api_warning:
+            detail = f"{api_warning} {detail}"
+        return _build_unavailable_response(
+            location=location,
+            error_detail=detail,
+            rate_limited=rate_limited,
+            retry_after_seconds=retry_after_seconds,
+            error_code="stale_cache_expired",
+        )
 
     def _compute_backoff_delay(
         self,
@@ -959,10 +1007,9 @@ class OpenMeteoAirQualityService:
                 f"{rate_entry.value.reason} (cooldown active: ~{remaining}s remaining)."
             )
             if fallback_entry is not None:
-                return self._to_cached_response(
+                return self._stale_fallback_or_unavailable(
                     fallback_entry,
                     location=location,
-                    is_expired_fallback=True,
                     api_warning=warning,
                     rate_limited=True,
                     retry_after_seconds=remaining,
@@ -1028,10 +1075,9 @@ class OpenMeteoAirQualityService:
                     )
                 fallback_entry, _ = self._cache.get_with_staleness(key)
                 if fallback_entry is not None:
-                    return self._to_cached_response(
+                    return self._stale_fallback_or_unavailable(
                         fallback_entry,
                         location=location,
-                        is_expired_fallback=True,
                         api_warning=exc.message,
                         rate_limited=exc.rate_limited,
                         retry_after_seconds=exc.retry_after_seconds,
