@@ -39,6 +39,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         version="0.2.0",
         description="Modular AirWise API for Open-Meteo air quality monitoring, household guidance, and indoor protection.",
     )
+    app.state.settings = settings
 
     @app.exception_handler(StarletteHTTPException)
     async def handle_http_exception(request, exc: StarletteHTTPException) -> JSONResponse:

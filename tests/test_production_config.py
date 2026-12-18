@@ -123,15 +123,14 @@ def test_cors_accepts_vercel_origins_and_preview_regex(monkeypatch) -> None:
         get_settings.cache_clear()
 
 
-def test_liveness_and_readiness_endpoints(monkeypatch) -> None:
-    monkeypatch.setattr(
-        "app.api.routes.health.get_settings",
-        lambda: Settings(
-            open_meteo_air_quality_url="https://air-quality.example/api",
-            open_meteo_geocoding_url="https://geocoding.example/search",
-        ),
+def test_liveness_and_readiness_endpoints() -> None:
+    settings = Settings(
+        app_name="Injected AirWise",
+        app_env="test",
+        open_meteo_air_quality_url="https://air-quality.example/api",
+        open_meteo_geocoding_url="https://geocoding.example/search",
     )
-    client = TestClient(create_app())
+    client = TestClient(create_app(settings))
 
     live = client.get("/api/v1/health/live")
     assert live.status_code == 200
@@ -140,21 +139,45 @@ def test_liveness_and_readiness_endpoints(monkeypatch) -> None:
     ready = client.get("/api/v1/health/ready")
     assert ready.status_code == 200
     assert ready.json()["status"] == "ready"
+    assert ready.json()["app_name"] == "Injected AirWise"
+    assert ready.json()["environment"] == "test"
     assert ready.json()["checks"] == {
         "open_meteo_air_quality_url": True,
         "open_meteo_geocoding_url": True,
     }
 
 
-def test_readiness_fails_for_invalid_required_configuration(monkeypatch) -> None:
-    monkeypatch.setattr(
-        "app.api.routes.health.get_settings",
-        lambda: Settings(
-            open_meteo_air_quality_url="not-a-url",
-            open_meteo_geocoding_url="https://geocoding.example/search",
-        ),
+def test_health_endpoint_uses_settings_injected_into_app() -> None:
+    settings = Settings(
+        app_name="Injected AirWise",
+        app_env="test",
+        open_meteo_air_quality_url="https://air-quality.example/api",
+        gemini_api_key="test-key",
+        gemini_model="test-model",
+        air_quality_cache_ttl_seconds=123,
     )
-    client = TestClient(create_app())
+    client = TestClient(create_app(settings))
+
+    response = client.get("/api/v1/health")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "ok",
+        "app_name": "Injected AirWise",
+        "environment": "test",
+        "open_meteo_configured": True,
+        "gemini_configured": True,
+        "gemini_model": "test-model",
+        "cache_ttl_seconds": 123,
+    }
+
+
+def test_readiness_fails_for_invalid_required_configuration() -> None:
+    settings = Settings(
+        open_meteo_air_quality_url="not-a-url",
+        open_meteo_geocoding_url="https://geocoding.example/search",
+    )
+    client = TestClient(create_app(settings))
 
     response = client.get("/api/v1/health/ready")
     assert response.status_code == 503
@@ -165,12 +188,9 @@ def test_readiness_fails_for_invalid_required_configuration(monkeypatch) -> None
     }
 
 
-def test_readiness_does_not_require_gemini_or_live_upstream_access(monkeypatch) -> None:
-    monkeypatch.setattr(
-        "app.api.routes.health.get_settings",
-        lambda: Settings(gemini_api_key=None),
-    )
-    client = TestClient(create_app())
+def test_readiness_does_not_require_gemini_or_live_upstream_access() -> None:
+    settings = Settings(gemini_api_key=None)
+    client = TestClient(create_app(settings))
 
     response = client.get("/api/v1/health/ready")
     assert response.status_code == 200
