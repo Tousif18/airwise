@@ -1,11 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, lazy, Suspense } from "react";
 import { handleMobileNavigationKeyDown, restoreMobileNavigationFocus, setMobileNavigationOpen } from "./utils/mobileNavigation";
 import Sidebar, { NAV_ITEMS } from "./components/layout/Sidebar";
 import HeaderBar from "./components/layout/HeaderBar";
 import DashboardPage from "./pages/DashboardPage";
-import AiAssistantPage from "./pages/AiAssistantPage";
-import IndoorAirGuidePage from "./pages/IndoorAirGuidePage";
-import EnvironmentalImpactPage from "./pages/EnvironmentalImpactPage";
 import {
   fetchAirQuality,
   fetchAssistantHealth,
@@ -21,7 +18,19 @@ import {
   DEFAULT_REFRESH_COOLDOWN_MS,
   RefreshCooldownTracker,
 } from "./utils/requestControl";
+const AiAssistantPage = lazy(() => import("./pages/AiAssistantPage"));
+const IndoorAirGuidePage = lazy(() => import("./pages/IndoorAirGuidePage"));
+const EnvironmentalImpactPage = lazy(() => import("./pages/EnvironmentalImpactPage"));
 
+const LoadingFallback = () => (
+  <div
+    className="flex items-center justify-center p-6 text-center text-slate-500"
+    role="status"
+    aria-live="polite"
+  >
+    Loading...
+  </div>
+);
 function getLocationKey(loc) {
   if (!loc) return null;
   if (loc.latitude != null && loc.longitude != null) {
@@ -340,32 +349,38 @@ export default function App() {
           )}
 
           {activePage === "assistant" && (
-            <AiAssistantPage
-              assistantStatus={assistantStatus}
-              selectedLocation={selectedLocation}
-              airQuality={airQuality}
-              presets={presets}
-              familyProfile={familyProfile}
-              familyLoading={familyLoading}
-              familyError={familyError}
-              onSaveFamilyProfile={handleSaveFamilyProfile}
-              onBackToDashboard={() => setActivePage("dashboard")}
-            />
+            <Suspense fallback={<LoadingFallback />}>
+              <AiAssistantPage
+                assistantStatus={assistantStatus}
+                selectedLocation={selectedLocation}
+                airQuality={airQuality}
+                presets={presets}
+                familyProfile={familyProfile}
+                familyLoading={familyLoading}
+                familyError={familyError}
+                onSaveFamilyProfile={handleSaveFamilyProfile}
+                onBackToDashboard={() => setActivePage("dashboard")}
+              />
+            </Suspense>
           )}
 
           {activePage === "indoor" && (
-            <IndoorAirGuidePage
-              selectedLocation={selectedLocation}
-              airQuality={airQuality}
-              familyProfile={familyProfile}
-              onBackToDashboard={() => setActivePage("dashboard")}
-            />
+            <Suspense fallback={<LoadingFallback />}>
+              <IndoorAirGuidePage
+                selectedLocation={selectedLocation}
+                airQuality={airQuality}
+                familyProfile={familyProfile}
+                onBackToDashboard={() => setActivePage("dashboard")}
+              />
+            </Suspense>
           )}
 
           {activePage === "impact" && (
-            <EnvironmentalImpactPage
-              onBackToDashboard={() => setActivePage("dashboard")}
-            />
+            <Suspense fallback={<LoadingFallback />}>
+              <EnvironmentalImpactPage
+                onBackToDashboard={() => setActivePage("dashboard")}
+              />
+            </Suspense>
           )}
         </main>
       </div>
