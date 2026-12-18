@@ -5,6 +5,7 @@ normal/forced requests share in-flight work rather than duplicate upstream calls
 """
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 import sys
 from pathlib import Path
 
@@ -59,10 +60,6 @@ def _payload(aqi: int) -> dict:
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    reason="Known defect: four-decimal coordinate rounding collides for nearby distinct locations.",
-)
 async def test_nearby_distinct_coordinates_do_not_share_cached_air_quality() -> None:
     calls = 0
 
@@ -74,7 +71,7 @@ async def test_nearby_distinct_coordinates_do_not_share_cached_air_quality() -> 
     service = OpenMeteoAirQualityService(
         Settings(air_quality_cache_ttl_seconds=600)
     )
-    # Both coordinates round to the same four-decimal pair in the current key.
+    # Nearby points must retain independent cache identities.
     first_location = _location("Point A", 22.57261, 88.36391)
     second_location = _location("Point B", 22.57264, 88.36394)
 
@@ -137,3 +134,64 @@ async def test_normal_and_force_refresh_join_same_in_flight_request() -> None:
     assert forced_result.us_aqi == 175.0
     assert normal_result.data_status == DataStatus.LIVE
     assert forced_result.data_status == DataStatus.LIVE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cache_age_seconds", "expected_status"),
+    [
+        (7200, DataStatus.CACHED),
+        (7201, DataStatus.UNAVAILABLE),
+    ],
+)
+async def test_stale_fallback_obeys_two_hour_maximum_age(
+    cache_age_seconds: int,
+    expected_status: DataStatus,
+) -> None:
+    now = datetime.now(timezone.utc)
+    provider_available = True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if provider_available:
+            return httpx.Response(200, json=_payload(165))
+        return httpx.Response(503, text="private provider failure")
+
+    service = OpenMeteoAirQualityService(
+        Settings(
+            air_quality_cache_ttl_seconds=600,
+            air_quality_stale_warning_seconds=300,
+            air_quality_max_stale_age_seconds=7200,
+            air_quality_max_retries=0,
+            air_quality_retry_base_delay_seconds=0.0,
+        ),
+        now_fn=lambda: now,
+    )
+    location = _location("Kolkata", 22.5726, 88.3639)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as client:
+        live = await service.get_air_quality(location, client=client)
+        assert live.data_status == DataStatus.LIVE
+
+        key = service._cache_key(location)
+        entry = service._cache._store[key]
+        entry.cached_at = now - timedelta(seconds=cache_age_seconds)
+        entry.expires_at = entry.cached_at + timedelta(seconds=600)
+
+        provider_available = False
+        result = await service.get_air_quality(
+            location, force_refresh=True, client=client
+        )
+
+    assert result.data_status == expected_status
+    if expected_status == DataStatus.CACHED:
+        assert result.us_aqi == 165.0
+        assert result.is_stale is True
+        assert result.cached_at == now - timedelta(seconds=cache_age_seconds)
+    else:
+        assert result.us_aqi is None
+        assert result.error_code == "stale_cache_expired"
+        assert "maximum allowed stale age is 120 minutes" in (
+            result.error_detail or ""
+        )
