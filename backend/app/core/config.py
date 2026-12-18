@@ -38,6 +38,8 @@ class Settings(BaseSettings):
     )
     air_quality_cache_ttl_seconds: int = 600
     air_quality_stale_warning_seconds: int = 300
+    # Maximum age for serving cached telemetry after a failed live refresh.
+    air_quality_max_stale_age_seconds: int = 7200
     air_quality_observation_stale_minutes: int = 180
     air_quality_rate_limit_cooldown_seconds: int = 60
     air_quality_max_retries: int = 2
