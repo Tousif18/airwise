@@ -45,6 +45,11 @@ class Settings(BaseSettings):
     air_quality_max_retries: int = 2
     air_quality_retry_base_delay_seconds: float = 0.5
     air_quality_retry_max_delay_seconds: float = 4.0
+    air_quality_total_timeout_seconds: float = Field(
+        default=10.0,
+        gt=0,
+        alias="AIR_QUALITY_TOTAL_TIMEOUT_SECONDS",
+    )
     geocoding_cache_ttl_seconds: int = 3600
     http_timeout_seconds: float = 10.0
 

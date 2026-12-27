@@ -889,99 +889,111 @@ class OpenMeteoAirQualityService:
         )
         max_retries = max(0, self._settings.air_quality_max_retries)
         max_delay = max(0.0, self._settings.air_quality_retry_max_delay_seconds)
+        total_timeout = self._settings.air_quality_total_timeout_seconds
 
         try:
-            for attempt in range(max_retries + 1):
-                try:
-                    response = await active_client.get(
-                        self._settings.open_meteo_air_quality_url,
-                        params=params,
-                    )
-                except (httpx.TimeoutException, httpx.TransportError) as exc:
-                    if attempt < max_retries:
-                        await asyncio.sleep(self._compute_backoff_delay(attempt))
-                        continue
-                    raise OpenMeteoUpstreamError(
-                        "Air-quality data is temporarily unavailable. Please try again.",
-                        error_code="upstream_unreachable",
-                    ) from exc
+            try:
+                async with asyncio.timeout(total_timeout):
+                    for attempt in range(max_retries + 1):
+                        try:
+                            response = await active_client.get(
+                                self._settings.open_meteo_air_quality_url,
+                                params=params,
+                            )
+                        except (httpx.TimeoutException, httpx.TransportError) as exc:
+                            if attempt < max_retries:
+                                await asyncio.sleep(
+                                    self._compute_backoff_delay(attempt)
+                                )
+                                continue
+                            raise OpenMeteoUpstreamError(
+                                "Air-quality data is temporarily unavailable. Please try again.",
+                                error_code="upstream_unreachable",
+                            ) from exc
 
-                status_code = response.status_code
-                if status_code == 429:
-                    retry_after = parse_retry_after_seconds(
-                        response.headers.get("retry-after")
-                    )
-                    effective_retry_after = (
-                        retry_after
-                        or self._settings.air_quality_rate_limit_cooldown_seconds
-                    )
-                    # Retry only if Retry-After fits within bounded request retry delay
-                    if (
-                        attempt < max_retries
-                        and (retry_after is None or retry_after <= max_delay)
-                    ):
-                        delay = self._compute_backoff_delay(
-                            attempt,
-                            retry_after_seconds=retry_after,
-                        )
-                        if delay > 0:
-                            await asyncio.sleep(delay)
-                        continue
-                    raise OpenMeteoUpstreamError(
-                        (
-                            f"Open-Meteo Air Quality API rate limit reached (HTTP 429). "
-                            f"Please wait about {effective_retry_after}s before retrying."
-                        ),
-                        rate_limited=True,
-                        retry_after_seconds=effective_retry_after,
-                        error_code="rate_limited",
-                    )
+                        status_code = response.status_code
+                        if status_code == 429:
+                            retry_after = parse_retry_after_seconds(
+                                response.headers.get("retry-after")
+                            )
+                            effective_retry_after = (
+                                retry_after
+                                or self._settings.air_quality_rate_limit_cooldown_seconds
+                            )
+                            if (
+                                attempt < max_retries
+                                and (retry_after is None or retry_after <= max_delay)
+                            ):
+                                delay = self._compute_backoff_delay(
+                                    attempt,
+                                    retry_after_seconds=retry_after,
+                                )
+                                if delay > 0:
+                                    await asyncio.sleep(delay)
+                                continue
+                            raise OpenMeteoUpstreamError(
+                                (
+                                    f"Open-Meteo Air Quality API rate limit reached (HTTP 429). "
+                                    f"Please wait about {effective_retry_after}s before retrying."
+                                ),
+                                rate_limited=True,
+                                retry_after_seconds=effective_retry_after,
+                                error_code="rate_limited",
+                            )
 
-                if status_code >= 500:
-                    if attempt < max_retries:
-                        await asyncio.sleep(self._compute_backoff_delay(attempt))
-                        continue
-                    raise OpenMeteoUpstreamError(
-                        f"Open-Meteo Air Quality API returned HTTP {status_code}.",
-                        error_code="upstream_server_error",
-                    )
+                        if status_code >= 500:
+                            if attempt < max_retries:
+                                await asyncio.sleep(
+                                    self._compute_backoff_delay(attempt)
+                                )
+                                continue
+                            raise OpenMeteoUpstreamError(
+                                f"Open-Meteo Air Quality API returned HTTP {status_code}.",
+                                error_code="upstream_server_error",
+                            )
 
-                if status_code >= 400:
-                    raise OpenMeteoUpstreamError(
-                        f"Open-Meteo Air Quality API returned HTTP {status_code}.",
-                        error_code="upstream_client_error",
-                    )
+                        if status_code >= 400:
+                            raise OpenMeteoUpstreamError(
+                                f"Open-Meteo Air Quality API returned HTTP {status_code}.",
+                                error_code="upstream_client_error",
+                            )
 
-                try:
-                    payload = response.json()
-                except ValueError as exc:
-                    logger.warning(
-                        "Open-Meteo air-quality response was not valid JSON (%s)",
-                        type(exc).__name__,
-                    )
-                    raise OpenMeteoUpstreamError(
-                        "Air-quality data is temporarily unavailable due to an invalid provider response.",
-                        error_code="invalid_upstream_payload",
-                    ) from exc
+                        try:
+                            payload = response.json()
+                        except ValueError as exc:
+                            logger.warning(
+                                "Open-Meteo air-quality response was not valid JSON (%s)",
+                                type(exc).__name__,
+                            )
+                            raise OpenMeteoUpstreamError(
+                                "Air-quality data is temporarily unavailable due to an invalid provider response.",
+                                error_code="invalid_upstream_payload",
+                            ) from exc
 
-                if not isinstance(payload, dict):
-                    logger.warning(
-                        "Open-Meteo air-quality payload has non-object root (%s)",
-                        type(payload).__name__,
-                    )
-                    raise OpenMeteoUpstreamError(
-                        "Air-quality data is temporarily unavailable due to an invalid provider response.",
-                        error_code="invalid_upstream_payload",
-                    )
-                return payload
+                        if not isinstance(payload, dict):
+                            logger.warning(
+                                "Open-Meteo air-quality payload has non-object root (%s)",
+                                type(payload).__name__,
+                            )
+                            raise OpenMeteoUpstreamError(
+                                "Air-quality data is temporarily unavailable due to an invalid provider response.",
+                                error_code="invalid_upstream_payload",
+                            )
+                        return payload
 
-            raise OpenMeteoUpstreamError(
-                "Open-Meteo Air Quality API retries exhausted.",
-                error_code="upstream_unavailable",
-            )
+                    raise OpenMeteoUpstreamError(
+                        "Open-Meteo Air Quality API retries exhausted.",
+                        error_code="upstream_unavailable",
+                    )
+            except TimeoutError as exc:
+                raise OpenMeteoUpstreamError(
+                    "Air-quality data is temporarily unavailable. Please try again.",
+                    error_code="upstream_timeout",
+                ) from exc
         finally:
             if owns_client:
                 await active_client.aclose()
+
 
     async def get_air_quality(
         self,
