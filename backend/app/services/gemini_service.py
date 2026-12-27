@@ -360,7 +360,17 @@ class GeminiAssistantService:
             system_instruction=SYSTEM_INSTRUCTION,
             schema_cls=GeminiGeneratedGuidance,
         )
-        return validate_gemini_guidance(guidance), model_used
+        try:
+            validated_guidance = validate_gemini_guidance(guidance)
+        except UnsafeAIResponseError as exc:
+            logger.warning(
+                "Gemini response rejected by safety guardrail (model=%s, reason=%s)",
+                model_used,
+                str(exc),
+            )
+            raise
+
+        return validated_guidance, model_used
 
     def _merge_with_assessment(
         self,
