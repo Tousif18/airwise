@@ -6,7 +6,7 @@ const API_BASE_URL =
     /\/+$/,
     ""
   );
-
+const AI_REQUEST_TIMEOUT_MS = 60_000;
 const FAMILY_PROFILE_STORAGE_KEY = "airwise_family_profile_v1";
 const DEFAULT_FAMILY_PROFILE = {
   city: "Kolkata",
@@ -196,7 +196,7 @@ export async function postAssistantChat(payload) {
       method: "POST",
       body: JSON.stringify(payload),
     },
-    30_000
+    AI_REQUEST_TIMEOUT_MS
   );
 }
 
@@ -207,15 +207,19 @@ export async function postAssistantRecommendations(payload) {
       method: "POST",
       body: JSON.stringify(payload),
     },
-    30_000
+    AI_REQUEST_TIMEOUT_MS
   );
 }
 
 export async function postIndoorRecommendations(payload) {
-  return requestJson("/api/v1/indoor/recommendations", {
-    method: "POST",
-    body: JSON.stringify(payload),
-  });
+  return requestJson(
+    "/api/v1/indoor/recommendations",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    AI_REQUEST_TIMEOUT_MS
+  );
 }
 
 export { API_BASE_URL, FAMILY_PROFILE_STORAGE_KEY, HOME_ENVIRONMENT_STORAGE_KEY };

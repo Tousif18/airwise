@@ -64,6 +64,11 @@ class Settings(BaseSettings):
         alias="GEMINI_FALLBACK_MODELS",
     )
     gemini_timeout_seconds: float = 25.0
+    gemini_total_timeout_seconds: float = Field(
+        default=55.0,
+        gt=0,
+        alias="GEMINI_TOTAL_TIMEOUT_SECONDS",
+    )
 
     model_config = SettingsConfigDict(
         env_file=(str(BACKEND_DIR / ".env"), ".env"),
@@ -91,7 +96,7 @@ class Settings(BaseSettings):
 
     @property
     def gemini_fallback_models(self) -> list[str]:
-        """Parse comma-separated fallback Gemini models for transient 503/504 errors."""
+        """Parse comma-separated fallback Gemini models for retryable upstream errors."""
         return [
             model.strip()
             for model in self.gemini_fallback_models_raw.split(",")

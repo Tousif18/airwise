@@ -14,7 +14,7 @@ export async function fetchWithTimeout(url, options = {}, timeoutMs = 30_000, fe
   } catch (error) {
     if (timedOut) {
       const timeoutError = new Error(
-        `AirWise assistant request timed out after ${Math.ceil(timeoutMs / 1000)} seconds. Please try again.`
+        `AirWise AI request timed out after ${Math.ceil(timeoutMs / 1000)} seconds. Please try again.`
       );
       timeoutError.name = "TimeoutError";
       timeoutError.isTimeoutError = true;

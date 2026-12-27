@@ -245,8 +245,17 @@ class GeminiAssistantService:
             )
 
             last_exc: Exception | None = None
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + self._settings.gemini_total_timeout_seconds
 
             for idx, model_name in enumerate(candidate_models):
+                remaining = deadline - loop.time()
+
+                if remaining <= 0:
+                    raise asyncio.TimeoutError(
+                        "Gemini total operation deadline exceeded."
+                    )
+
                 try:
                     async def _call(selected_model: str = model_name) -> Any:
                         return await client.aio.models.generate_content(
@@ -257,7 +266,10 @@ class GeminiAssistantService:
 
                     response = await asyncio.wait_for(
                         _call(),
-                        timeout=self._settings.gemini_timeout_seconds,
+                        timeout=min(
+                            self._settings.gemini_timeout_seconds,
+                            remaining,
+                        ),
                     )
 
                     parsed = getattr(response, "parsed", None)

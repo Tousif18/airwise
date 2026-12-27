@@ -1,5 +1,6 @@
 """Automated tests for AirWise Phase 2: Family Profile, Decision Engine, Context Builder, Gemini Service, and Assistant API."""
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sys
@@ -42,7 +43,6 @@ from app.services.gemini_service import (
 from app.services.indoor_advisor import IndoorAirAdvisorService
 from app.services.open_meteo import OpenMeteoAirQualityService
 from app.schemas.indoor import HomeEnvironmentProfile
-
 
 def _sample_location() -> LocationOption:
     return LocationOption(
@@ -985,4 +985,50 @@ async def test_gemini_client_is_closed_after_failure() -> None:
             schema_cls=type(_valid_gemini_guidance()),
         )
 
+    assert aio.closed is True
+
+
+@pytest.mark.asyncio
+async def test_gemini_total_deadline_stops_fallback_attempts() -> None:
+    attempted_models: list[str] = []
+
+    class SlowModels:
+        async def generate_content(self, **kwargs):
+            model_name = kwargs["model"]
+            attempted_models.append(model_name)
+
+            if model_name == "gemini-3.8-flash":
+                await asyncio.sleep(0.08)
+
+            raise RuntimeError("Simulated transient failure")
+
+    class ClosableAio:
+        def __init__(self):
+            self.models = SlowModels()
+            self.closed = False
+
+        async def aclose(self):
+            self.closed = True
+
+    aio = ClosableAio()
+
+    service = GeminiAssistantService(
+        Settings(
+            gemini_api_key="test-key",
+            gemini_model="gemini-3.8-flash",
+            gemini_fallback_models_raw="gemini-3.5-flash,gemini-3.5-flash-lite",
+            gemini_timeout_seconds=1.0,
+            gemini_total_timeout_seconds=0.05,
+        ),
+        client_factory=lambda *_: SimpleNamespace(aio=aio),
+    )
+
+    with pytest.raises(asyncio.TimeoutError):
+        await service.invoke_structured_json(
+            prompt="Test prompt",
+            system_instruction="Test instructions",
+            schema_cls=type(_valid_gemini_guidance()),
+        )
+
+    assert attempted_models == ["gemini-3.8-flash"]
     assert aio.closed is True
