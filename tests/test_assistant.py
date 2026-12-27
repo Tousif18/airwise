@@ -629,6 +629,62 @@ async def test_gemini_transient_server_error_rolls_over_to_fallback_model() -> N
     assert result.fallback_reason is None
 
 
+@pytest.mark.asyncio
+async def test_gemini_invalid_argument_rolls_over_to_fallback_model() -> None:
+    from google.genai.errors import ClientError
+
+    valid_guidance = _valid_gemini_guidance()
+    seen_models: list[str] = []
+
+    class RolloverModels:
+        async def generate_content(self, **kwargs):
+            model_name = kwargs["model"]
+            seen_models.append(model_name)
+
+            if model_name == "gemini-3.8-flash":
+                raise ClientError(
+                    400,
+                    {
+                        "error": {
+                            "code": 400,
+                            "status": "INVALID_ARGUMENT",
+                            "message": "Unsupported schema for this model",
+                        }
+                    },
+                )
+
+            return SimpleNamespace(
+                parsed=valid_guidance,
+                text=valid_guidance.model_dump_json(),
+            )
+
+    service = GeminiAssistantService(
+        Settings(
+            gemini_api_key="test-key",
+            gemini_model="gemini-3.8-flash",
+            gemini_fallback_models_raw="gemini-3.5-flash-lite",
+        ),
+        client_factory=lambda *_: SimpleNamespace(
+            aio=SimpleNamespace(models=RolloverModels())
+        ),
+    )
+
+    result = await service.generate_guidance(
+        air_quality=_sample_air_quality(),
+        profile=_sample_profile(),
+        question="Is it a good day for my child to play outdoors?",
+    )
+
+    assert seen_models == [
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+    ]
+    assert result.response_source == ResponseSourceMode.GEMINI
+    assert result.is_ai_generated is True
+    assert result.model_used == "gemini-3.5-flash-lite"
+    assert result.fallback_reason is None
+
+
 def test_assistant_health_reports_gemini_available_none_when_configured() -> None:
     service = GeminiAssistantService(
         Settings(gemini_api_key="test-key", gemini_model="gemini-2.5-flash")

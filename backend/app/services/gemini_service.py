@@ -143,15 +143,24 @@ def validate_gemini_guidance(guidance: GeminiGeneratedGuidance) -> GeminiGenerat
 
 
 def _is_transient_api_error(exc: Exception) -> bool:
-    """Return True for transient upstream overload/timeout errors eligible for fallback model."""
+    """Return True for retryable upstream errors eligible for model fallback."""
     if isinstance(exc, asyncio.TimeoutError):
         return True
+
     if isinstance(exc, genai_errors.ServerError):
         return True
-    if isinstance(exc, genai_errors.APIError) and getattr(exc, "code", None) in (429, 500, 502, 503, 504):
-        return True
-    return False
 
+    if isinstance(exc, genai_errors.APIError):
+        code = getattr(exc, "code", None)
+        status = getattr(exc, "status", None)
+
+        if code in (429, 500, 502, 503, 504):
+            return True
+
+        if code == 400 and status == "INVALID_ARGUMENT":
+            return True
+
+    return False
 
 class GeminiAssistantService:
     """Modular Gemini integration backed by deterministic safety rules and fallback."""
