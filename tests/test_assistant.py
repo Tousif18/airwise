@@ -563,6 +563,37 @@ async def test_gemini_invalid_json_or_unsafe_claim_triggers_fallback() -> None:
     assert "safety guardrail" in (res_unsafe.fallback_reason or "").lower()
 
 
+def test_gemini_safety_guardrail_accepts_qualified_protection_statements() -> None:
+    from app.services.gemini_service import validate_text_safety
+
+    safe_statements = [
+        "Air purifiers do not provide 100% protection.",
+        "Masks cannot guarantee 100% protection.",
+        "Air purifiers do not eliminate all exposure.",
+        "No air purifier is 100% safe.",
+    ]
+
+    for statement in safe_statements:
+        validate_text_safety([statement])
+
+
+def test_gemini_safety_guardrail_rejects_absolute_protection_claims() -> None:
+    from app.services.gemini_service import (
+        UnsafeAIResponseError,
+        validate_text_safety,
+    )
+
+    unsafe_statements = [
+        "This air purifier provides 100% protection.",
+        "This mask guarantees 100% protection.",
+        "This filter is 100% safe.",
+    ]
+
+    for statement in unsafe_statements:
+        with pytest.raises(UnsafeAIResponseError):
+            validate_text_safety([statement])
+
+
 @pytest.mark.asyncio
 async def test_gemini_valid_structured_response_succeeds_with_mock() -> None:
     valid_guidance = _valid_gemini_guidance()

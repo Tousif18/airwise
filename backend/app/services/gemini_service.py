@@ -82,7 +82,7 @@ _UNSAFE_CLAIM_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     ),
     (
         re.compile(
-            r"(?<!not\s)(?<!never\s)(?<!no\s)\b100%\s+(protection|safe|filtered|eliminated)\b",
+            r"\b100%\s+(protection|safe|filtered|eliminated)\b",
             re.I,
         ),
         "Prohibited 100% protection guarantee",
@@ -119,10 +119,34 @@ def sanitize_error_message(message: str, api_key: str | None = None) -> str:
 def validate_text_safety(text_blobs: list[str]) -> None:
     """Validate text strings against AirWise medical and air-cleaning safety rules."""
     combined = "\n".join(text_blobs)
+
     for pattern, reason in _UNSAFE_CLAIM_PATTERNS:
-        if pattern.search(combined):
+        for match in pattern.finditer(combined):
+            if (
+                reason == "Prohibited 100% protection guarantee"
+                and _is_qualified_protection_statement(combined, match)
+            ):
+                continue
+
             raise UnsafeAIResponseError(reason)
 
+def _is_qualified_protection_statement(text: str, match: re.Match[str]) -> bool:
+    """Identify explicit negation immediately governing a protection claim."""
+    prefix = text[max(0, match.start() - 60):match.start()].lower()
+
+    direct_negation = re.search(
+        r"\b(?:do not|don't|does not|doesn't|cannot|can't|never)\s+"
+        r"(?:(?:fully|completely|guarantee|guarantees|provide|provides|"
+        r"offer|offers|ensure|ensures)\s+){0,3}$",
+        prefix,
+    )
+
+    negative_subject = re.search(
+        r"\bno\s+(?:[\w-]+\s+){1,2}(?:is|are)\s*$",
+        prefix,
+    )
+
+    return bool(direct_negation or negative_subject)
 
 def validate_gemini_guidance(guidance: GeminiGeneratedGuidance) -> GeminiGeneratedGuidance:
     """Validate structured Gemini output against AirWise safety guardrails."""
