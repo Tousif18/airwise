@@ -445,6 +445,49 @@ async def test_gemini_exception_logs_metadata_without_exception_details(caplog) 
     assert "RuntimeError" in caplog.text
     assert "private upstream diagnostic payload" not in caplog.text
 
+@pytest.mark.asyncio
+async def test_gemini_api_error_logs_safe_metadata_only(caplog) -> None:
+    from google.genai.errors import ClientError
+
+    private_message = "private upstream diagnostic payload"
+
+    class FailingModels:
+        async def generate_content(self, **kwargs):
+            raise ClientError(
+                400,
+                {
+                    "error": {
+                        "code": 400,
+                        "status": "INVALID_ARGUMENT",
+                        "message": private_message,
+                    }
+                },
+            )
+
+    service = GeminiAssistantService(
+        Settings(
+            gemini_api_key="test-key",
+            gemini_model="gemini-2.5-flash",
+        ),
+        client_factory=lambda *_: SimpleNamespace(
+            aio=SimpleNamespace(models=FailingModels())
+        ),
+    )
+
+    with caplog.at_level("WARNING", logger="app.services.gemini_service"):
+        result = await service.generate_guidance(
+            air_quality=_sample_air_quality(),
+            profile=_sample_profile(),
+            question="Should we ventilate our home right now?",
+        )
+
+    assert result.response_source == ResponseSourceMode.RULE_BASED_FALLBACK
+    assert "Gemini call failed" in caplog.text
+    assert "gemini-2.5-flash" in caplog.text
+    assert "ClientError" in caplog.text
+    assert "400" in caplog.text
+    assert "INVALID_ARGUMENT" in caplog.text
+    assert private_message not in caplog.text
 
 @pytest.mark.asyncio
 async def test_gemini_exception_falls_back_gracefully() -> None:
