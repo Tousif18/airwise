@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import re
+from copy import deepcopy
 from typing import Any, Callable, TypeVar
 
 from google import genai
@@ -27,6 +28,29 @@ from app.services.decision_engine import DecisionAssessment, DeterministicDecisi
 logger = logging.getLogger(__name__)
 
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
+
+
+def _build_gemini_compatible_schema(schema_cls: type[SchemaT]) -> dict[str, Any]:
+    """Build a Gemini-compatible schema without weakening Pydantic validation."""
+    schema = deepcopy(schema_cls.model_json_schema())
+
+    def remove_unsupported_constraints(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {
+                key: remove_unsupported_constraints(child)
+                for key, child in value.items()
+                if key not in {"minLength", "maxLength"}
+            }
+
+        if isinstance(value, list):
+            return [
+                remove_unsupported_constraints(item)
+                for item in value
+            ]
+
+        return value
+
+    return remove_unsupported_constraints(schema)
 
 SYSTEM_INSTRUCTION = """You are AirWise, a practical urban air-quality assistant for families.
 
@@ -208,7 +232,7 @@ class GeminiAssistantService:
                 system_instruction=system_instruction,
                 temperature=0.2,
                 response_mime_type="application/json",
-                response_json_schema=schema_cls.model_json_schema(),
+                response_json_schema=_build_gemini_compatible_schema(schema_cls),
             )
 
             last_exc: Exception | None = None
