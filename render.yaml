@@ -22,11 +22,13 @@ services:
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL
-        value: "gemini-3.5-flash-lite"
+        value: "gemini-3.8-flash"
       - key: GEMINI_FALLBACK_MODELS
-        value: "gemini-3.5-flash,gemini-3.5-flash-lite"
+        value: "gemini-3.5-flash-lite,gemini-3.5-flash"
       - key: GEMINI_TIMEOUT_SECONDS
-        value: "25.0"
+        value: "14.0"
+      - key: GEMINI_TOTAL_TIMEOUT_SECONDS
+        value: "45.0"
       - key: OPEN_METEO_AIR_QUALITY_URL
         value: "https://air-quality-api.open-meteo.com/v1/air-quality"
       - key: OPEN_METEO_GEOCODING_URL

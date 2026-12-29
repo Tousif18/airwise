@@ -23,6 +23,7 @@ from app.schemas.assistant import RiskLevel
 from app.schemas.family import FamilyProfile, SensitivityLevel
 from app.services.decision_engine import (
     DeterministicDecisionEngine,
+    _risk_from_cpcb_aqi,
     _risk_from_european_aqi,
     _risk_from_us_aqi,
     classify_european_aqi,
@@ -96,6 +97,7 @@ def test_invalid_values_never_produce_misleading_aqi_or_category(invalid_value) 
     assert classify_european_aqi(invalid_value) == "Unavailable"
     assert _risk_from_us_aqi(invalid_value) == RiskLevel.UNKNOWN
     assert _risk_from_european_aqi(invalid_value) == RiskLevel.UNKNOWN
+    assert _risk_from_cpcb_aqi(invalid_value) == RiskLevel.UNKNOWN
 
 
 @pytest.mark.parametrize(
@@ -135,11 +137,11 @@ def test_us_aqi_classification_and_risk_match_rounded_integer_across_all_thresho
 @pytest.mark.parametrize(
     ("threshold", "lower_category", "higher_category", "lower_risk", "higher_risk"),
     [
-        (20, "Good", "Fair", RiskLevel.LOW, RiskLevel.MODERATE),
-        (40, "Fair", "Moderate", RiskLevel.MODERATE, RiskLevel.SENSITIVE_CAUTION),
-        (60, "Moderate", "Poor", RiskLevel.SENSITIVE_CAUTION, RiskLevel.HIGH),
-        (80, "Poor", "Very Poor", RiskLevel.HIGH, RiskLevel.VERY_HIGH),
-        (100, "Very Poor", "Extremely Poor", RiskLevel.VERY_HIGH, RiskLevel.HAZARDOUS),
+        (20, "Good", "Fair", RiskLevel.LOW, RiskLevel.LOW),
+        (40, "Fair", "Moderate", RiskLevel.LOW, RiskLevel.MODERATE),
+        (60, "Moderate", "Poor", RiskLevel.MODERATE, RiskLevel.HIGH),
+        (80, "Poor", "Very Poor", RiskLevel.HIGH, RiskLevel.HIGH),
+        (100, "Very Poor", "Extremely Poor", RiskLevel.HIGH, RiskLevel.VERY_HIGH),
     ],
 )
 def test_european_aqi_classification_and_risk_match_rounded_integer_across_all_thresholds(
@@ -169,7 +171,8 @@ def test_european_aqi_classification_and_risk_match_rounded_integer_across_all_t
 @pytest.mark.parametrize(
     ("us_aqi", "eaqi", "expected_us_snippet", "expected_eaqi_snippet", "expected_risk"),
     [
-        (50.4, 20.4, "US AQI 50 (Good)", "European AQI 20 (Good)", RiskLevel.LOW),
+        # Without 6-pollutant component coverage, scalar LOW AQIs classify conservatively as UNKNOWN
+        (50.4, 20.4, "US AQI 50 (Good)", "European AQI 20 (Good)", RiskLevel.UNKNOWN),
         (50.5, 20.5, "US AQI 51 (Moderate)", "European AQI 21 (Fair)", RiskLevel.MODERATE),
         (100.4, 40.4, "US AQI 100 (Moderate)", "European AQI 40 (Fair)", RiskLevel.MODERATE),
         (
@@ -315,3 +318,61 @@ async def test_open_meteo_service_preserves_raw_float_and_matches_rounded_catego
     assert res.aqi_category == "Good"
     assert res.european_aqi == 20.5
     assert classify_european_aqi(res.european_aqi) == "Fair"
+
+
+@pytest.mark.parametrize(
+    ("threshold", "lower_risk", "higher_risk"),
+    [
+        (50, RiskLevel.LOW, RiskLevel.MODERATE),
+        (100, RiskLevel.MODERATE, RiskLevel.SENSITIVE_CAUTION),
+        (200, RiskLevel.SENSITIVE_CAUTION, RiskLevel.HIGH),
+        (300, RiskLevel.HIGH, RiskLevel.VERY_HIGH),
+        (400, RiskLevel.VERY_HIGH, RiskLevel.HAZARDOUS),
+    ],
+)
+def test_cpcb_risk_mapping_shares_half_up_rounding_parity(
+    threshold: int,
+    lower_risk: RiskLevel,
+    higher_risk: RiskLevel,
+) -> None:
+    assert round_aqi_value(threshold + 0.4) == threshold
+    assert _risk_from_cpcb_aqi(threshold + 0.4) == lower_risk
+    assert round_aqi_value(threshold + 0.5) == threshold + 1
+    assert _risk_from_cpcb_aqi(threshold + 0.5) == higher_risk
+
+
+def test_eaqi_very_poor_sensitive_escalation_respects_half_up_boundary() -> None:
+    fixed_now = datetime(2026, 12, 13, 12, 30, tzinfo=timezone.utc)
+    engine = DeterministicDecisionEngine(Settings(), now_fn=lambda: fixed_now)
+    sensitive = FamilyProfile(
+        children_count=1,
+        elderly_count=0,
+        has_respiratory_condition=True,
+        sensitivity_level=SensitivityLevel.HIGH,
+    )
+
+    poor_aq = AirQualityOverviewResponse(
+        location=_location(),
+        data_status=DataStatus.LIVE,
+        telemetry_kind=ValueKind.ESTIMATED,
+        observation_time="2026-12-13T18:00",
+        fetched_at=fixed_now,
+        us_aqi=None,
+        european_aqi=80.4,
+        aqi_category="Unavailable",
+        indian_aqi=IndianAQISummary(status=DataStatus.UNAVAILABLE),
+        pollutants=[],
+        hourly_trend=[],
+    )
+    poor_assessment = engine.assess(poor_aq, sensitive)
+    assert classify_european_aqi(poor_aq.european_aqi) == "Poor"
+    assert poor_assessment.risk_level == RiskLevel.HIGH
+    assert poor_assessment.sensitivity_escalated is False
+
+    very_poor_aq = poor_aq.model_copy(update={"european_aqi": 80.5})
+    very_poor_assessment = engine.assess(very_poor_aq, sensitive)
+    assert classify_european_aqi(very_poor_aq.european_aqi) == "Very Poor"
+    assert very_poor_assessment.base_risk_level == RiskLevel.HIGH
+    assert very_poor_assessment.scale_risk_breakdown["european_aqi"] == "high"
+    assert very_poor_assessment.risk_level == RiskLevel.VERY_HIGH
+    assert very_poor_assessment.sensitivity_escalated is True

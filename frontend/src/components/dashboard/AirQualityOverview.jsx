@@ -18,6 +18,7 @@ import {
 import DataStatusBadge from "../common/DataStatusBadge";
 import { EmptyState, LoadingCardSkeleton } from "../common/StateFeedback";
 import {
+  formatFetchedLabel,
   formatHourLabel,
   formatObservationTime,
   formatTimestamp,
@@ -373,7 +374,10 @@ export default function AirQualityOverview({
                     : "Served from TTL cache"
                   : "No live or cached reading"}
             </span>
-            {fetchedAt && <span>Fetched: {formatTimestamp(fetchedAt)} UTC</span>}
+            {(() => {
+              const fetchedLabel = formatFetchedLabel(fetchedAt);
+              return fetchedLabel ? <span>{fetchedLabel}</span> : null;
+            })()}
           </div>
         </div>
 

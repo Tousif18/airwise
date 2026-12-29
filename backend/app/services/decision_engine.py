@@ -7,13 +7,16 @@ independent of Gemini and generates deterministic rule-based fallback responses.
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Callable, Iterable
+from enum import Enum
+import math
+from typing import Any, Callable, Iterable
 
 from app.core.config import Settings
 from app.schemas.air_quality import (
     AirQualityOverviewResponse,
     DataStatus,
     HourlyTrendPoint,
+    IndianAQISummary,
     PollutantReading,
     ValueKind,
 )
@@ -28,6 +31,11 @@ from app.schemas.assistant import (
     RiskLevel,
 )
 from app.schemas.family import CommuteMethod, FamilyProfile, SensitivityLevel, VentilationPreference
+from app.services.cpcb_aqi import (
+    CPCB_PARAMETERS,
+    calculate_cpcb_sub_index,
+    classify_cpcb_aqi,
+)
 from app.services.open_meteo import (
     classify_us_aqi,
     evaluate_observation_staleness,
@@ -86,79 +94,644 @@ def _risk_from_us_aqi(us_aqi: float | None) -> RiskLevel:
 
 
 def _risk_from_european_aqi(eaqi: float | None) -> RiskLevel:
+    """Map rounded Open-Meteo European AQI (EAQI) to calibrated AirWise base RiskLevel.
+
+    Official EEA labels (`Good`, `Fair`, `Moderate`, `Poor`, `Very Poor`, `Extremely Poor`)
+    are preserved separately in `classify_european_aqi()`. Sensitive-household escalation
+    for `Very Poor` (81-100) is applied explicitly in `DeterministicDecisionEngine.assess()`.
+    """
     rounded = round_aqi_value(eaqi)
     if rounded is None:
         return RiskLevel.UNKNOWN
-    if rounded <= 20:
-        return RiskLevel.LOW
     if rounded <= 40:
-        return RiskLevel.MODERATE
-    if rounded <= 60:
-        return RiskLevel.SENSITIVE_CAUTION
-    if rounded <= 80:
-        return RiskLevel.HIGH
-    if rounded <= 100:
-        return RiskLevel.VERY_HIGH
-    return RiskLevel.HAZARDOUS
-
-
-def _risk_from_cpcb_aqi(cpcb_aqi: int | None) -> RiskLevel:
-    if cpcb_aqi is None:
-        return RiskLevel.UNKNOWN
-    if cpcb_aqi <= 50:
         return RiskLevel.LOW
-    if cpcb_aqi <= 100:
+    if rounded <= 60:
         return RiskLevel.MODERATE
-    if cpcb_aqi <= 200:
-        return RiskLevel.SENSITIVE_CAUTION
-    if cpcb_aqi <= 300:
+    if rounded <= 100:
         return RiskLevel.HIGH
-    if cpcb_aqi <= 400:
+    return RiskLevel.VERY_HIGH
+
+
+def _valid_cpcb_aqi(indian_aqi: IndianAQISummary) -> int | float | None:
+    """Return finite, non-negative CPCB AQI only when Indian AQI summary is available."""
+    if indian_aqi.status not in (DataStatus.LIVE, DataStatus.CACHED):
+        return None
+    aqi = indian_aqi.aqi
+    if aqi is None or isinstance(aqi, bool):
+        return None
+    try:
+        numeric = float(aqi)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(numeric) or numeric < 0:
+        return None
+    return aqi
+
+
+def _risk_from_cpcb_aqi(cpcb_aqi: int | float | None) -> RiskLevel:
+    rounded = round_aqi_value(cpcb_aqi)
+    if rounded is None:
+        return RiskLevel.UNKNOWN
+    if rounded <= 50:
+        return RiskLevel.LOW
+    if rounded <= 100:
+        return RiskLevel.MODERATE
+    if rounded <= 200:
+        return RiskLevel.SENSITIVE_CAUTION
+    if rounded <= 300:
+        return RiskLevel.HIGH
+    if rounded <= 400:
         return RiskLevel.VERY_HIGH
     return RiskLevel.HAZARDOUS
+
+
+def _valid_non_negative_float(value: Any) -> float | None:
+    """Return finite, non-negative float value or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(numeric) or numeric < 0:
+        return None
+    return numeric
+
+
+def _validated_hour_counts(
+    is_valid: bool,
+    valid_hours: Any,
+    required_hours: Any,
+) -> tuple[int | None, int | None]:
+    """Validate valid/required hour counts only when the associated averaged value is valid."""
+    if not is_valid:
+        return None, None
+    valid = (
+        valid_hours
+        if isinstance(valid_hours, int)
+        and not isinstance(valid_hours, bool)
+        and valid_hours >= 0
+        else None
+    )
+    required = (
+        required_hours
+        if isinstance(required_hours, int)
+        and not isinstance(required_hours, bool)
+        and required_hours > 0
+        else None
+    )
+    return valid, required
+
+
+def _valid_pollutant_value(reading: PollutantReading) -> float | None:
+    """Return finite, non-negative concentration for eligible LIVE/CACHED pollutant readings."""
+    if reading.status not in (DataStatus.LIVE, DataStatus.CACHED):
+        return None
+    return _valid_non_negative_float(reading.value)
+
+
+def _risk_from_pm25(pm25: float | None) -> RiskLevel:
+    if pm25 is None:
+        return RiskLevel.UNKNOWN
+    if pm25 > 120:
+        return RiskLevel.VERY_HIGH
+    if pm25 > 60:
+        return RiskLevel.HIGH
+    if pm25 > 35:
+        return RiskLevel.SENSITIVE_CAUTION
+    if pm25 > 15:
+        return RiskLevel.MODERATE
+    return RiskLevel.UNKNOWN
+
+
+def _risk_from_pm10(pm10: float | None) -> RiskLevel:
+    if pm10 is None:
+        return RiskLevel.UNKNOWN
+    if pm10 > 250:
+        return RiskLevel.HIGH
+    if pm10 > 100:
+        return RiskLevel.SENSITIVE_CAUTION
+    if pm10 > 45:
+        return RiskLevel.MODERATE
+    return RiskLevel.UNKNOWN
+
+
+def _risk_from_no2(no2: float | None) -> RiskLevel:
+    if no2 is None:
+        return RiskLevel.UNKNOWN
+    if no2 > 180:
+        return RiskLevel.HIGH
+    if no2 > 80:
+        return RiskLevel.SENSITIVE_CAUTION
+    if no2 > 25:
+        return RiskLevel.MODERATE
+    return RiskLevel.UNKNOWN
+
+
+def _risk_from_ozone(o3: float | None) -> RiskLevel:
+    if o3 is not None and o3 > 100:
+        return RiskLevel.SENSITIVE_CAUTION
+    return RiskLevel.UNKNOWN
 
 
 def _risk_from_pollutants(pollutants: list[PollutantReading]) -> RiskLevel:
-    """Assess acute pollutant elevation against WHO/urban thresholds."""
-    by_key = {p.key: p.value for p in pollutants if p.value is not None}
-    risks: list[RiskLevel] = []
+    """Assess acute pollutant elevation against existing AirWise thresholds."""
+    by_key: dict[str, float] = {}
+    for p in pollutants:
+        val = _valid_pollutant_value(p)
+        if val is not None:
+            by_key[p.key] = val
+    risks = [
+        _risk_from_pm25(by_key.get("pm2_5")),
+        _risk_from_pm10(by_key.get("pm10")),
+        _risk_from_no2(by_key.get("nitrogen_dioxide")),
+        _risk_from_ozone(by_key.get("ozone")),
+    ]
+    return _max_risk([r for r in risks if r != RiskLevel.UNKNOWN])
 
-    pm25 = by_key.get("pm2_5")
-    if pm25 is not None:
-        if pm25 > 120:
-            risks.append(RiskLevel.VERY_HIGH)
-        elif pm25 > 60:
-            risks.append(RiskLevel.HIGH)
-        elif pm25 > 35:
-            risks.append(RiskLevel.SENSITIVE_CAUTION)
-        elif pm25 > 15:
-            risks.append(RiskLevel.MODERATE)
-        else:
-            risks.append(RiskLevel.LOW)
 
-    pm10 = by_key.get("pm10")
-    if pm10 is not None:
-        if pm10 > 250:
-            risks.append(RiskLevel.HIGH)
-        elif pm10 > 100:
-            risks.append(RiskLevel.SENSITIVE_CAUTION)
-        elif pm10 > 45:
-            risks.append(RiskLevel.MODERATE)
+class PollutantEvaluationState(str, Enum):
+    """Per-pollutant evaluation outcome separating assessed evidence from unassessed gaps."""
 
-    no2 = by_key.get("nitrogen_dioxide")
-    if no2 is not None:
-        if no2 > 180:
-            risks.append(RiskLevel.HIGH)
-        elif no2 > 80:
-            risks.append(RiskLevel.SENSITIVE_CAUTION)
-        elif no2 > 25:
-            risks.append(RiskLevel.MODERATE)
+    ELEVATED = "elevated"
+    ASSESSED_BELOW_THRESHOLD = "assessed_below_threshold"
+    UNASSESSED = "unassessed"
 
-    o3 = by_key.get("ozone")
-    if o3 is not None and o3 > 100:
-        risks.append(RiskLevel.SENSITIVE_CAUTION)
 
-    return _max_risk(risks)
+CORE_POLLUTANT_KEYS: tuple[str, ...] = (
+    "pm2_5",
+    "pm10",
+    "nitrogen_dioxide",
+    "ozone",
+    "sulphur_dioxide",
+    "carbon_monoxide",
+)
+
+_POLLUTANT_FORMULAS: dict[str, str] = {
+    key: meta.formula for key, meta in CPCB_PARAMETERS.items()
+}
+
+
+class PollutantSignalAttribution(str, Enum):
+    """Identifies which validated pollutant signals or opaque composite AQI drove risk."""
+
+    PARTICULATE_SIGNAL_DETECTED = "particulate_signal_detected"
+    OZONE_SIGNAL_DETECTED = "ozone_signal_detected"
+    OTHER_GAS_SIGNAL_DETECTED = "other_gas_signal_detected"
+    MIXED_POLLUTANT_SIGNALS = "mixed_pollutant_signals"
+    UNATTRIBUTED_COMPOSITE_AQI = "unattributed_composite_aqi"
+    NO_DETECTED_SIGNAL_OR_UNKNOWN = "no_detected_signal_or_unknown"
+
+
+_PARTICULATE_KEYS = frozenset({"pm2_5", "pm10"})
+_OTHER_GAS_KEYS = frozenset({"nitrogen_dioxide", "sulphur_dioxide", "carbon_monoxide"})
+
+
+def _normalize_cpcb_unit(unit: Any) -> str | None:
+    if not isinstance(unit, str):
+        return None
+    normalized = (
+        unit.strip()
+        .lower()
+        .replace("µ", "μ")
+        .replace("ug", "μg")
+        .replace("/m3", "/m³")
+    )
+    return normalized or None
+
+
+def _validate_cpcb_metadata(
+    key: str,
+    conc_raw: Any,
+    valid_hours: Any,
+    required_hours: Any,
+    sub_index: Any,
+    unit: Any,
+    averaging_period: Any,
+    *,
+    formula: Any = None,
+    category: Any = None,
+    min_sub_index: int = 0,
+) -> bool:
+    """Verify CPCB sub-index metadata meets identity, unit, window, and interpolation rules."""
+    meta = CPCB_PARAMETERS.get(key)
+    if meta is None:
+        return False
+    if formula is not None and (not isinstance(formula, str) or formula != meta.formula):
+        return False
+    conc = _valid_non_negative_float(conc_raw)
+    if conc is None:
+        return False
+    if _normalize_cpcb_unit(unit) != _normalize_cpcb_unit(meta.unit):
+        return False
+    if not isinstance(averaging_period, str) or averaging_period.strip() != meta.averaging_period:
+        return False
+    if (
+        not isinstance(required_hours, int)
+        or isinstance(required_hours, bool)
+        or required_hours != meta.window_hours
+    ):
+        return False
+    if (
+        not isinstance(valid_hours, int)
+        or isinstance(valid_hours, bool)
+        or valid_hours < meta.min_valid_hours
+        or valid_hours > required_hours
+    ):
+        return False
+    if (
+        not isinstance(sub_index, int)
+        or isinstance(sub_index, bool)
+        or sub_index < min_sub_index
+        or sub_index > 500
+    ):
+        return False
+    if category is not None and (
+        not isinstance(category, str) or category != classify_cpcb_aqi(sub_index)
+    ):
+        return False
+    expected_sub = calculate_cpcb_sub_index(key, conc)
+    return expected_sub is not None and abs(sub_index - expected_sub) <= 1
+
+
+def _validate_cpcb_evidence(
+    key: str,
+    conc_raw: Any,
+    valid_hours: Any,
+    required_hours: Any,
+    sub_index: Any,
+    unit: Any,
+    averaging_period: Any,
+) -> bool:
+    """Verify elevated sub-index metadata (>50) for prominent-pollutant attribution."""
+    return _validate_cpcb_metadata(
+        key,
+        conc_raw,
+        valid_hours,
+        required_hours,
+        sub_index,
+        unit,
+        averaging_period,
+        min_sub_index=51,
+    )
+
+
+def _extract_validated_cpcb_sub_indices(
+    air_quality: AirQualityOverviewResponse,
+    *,
+    envelope_available: bool,
+) -> dict[str, int]:
+    """Validate individual 0..500 CPCB pollutant sub-indices independently of composite quorum."""
+    if not envelope_available:
+        return {}
+
+    indian_aqi = air_quality.indian_aqi
+    if not isinstance(indian_aqi.sub_indices, list):
+        return {}
+
+    readings_by_key: dict[str, list[PollutantReading]] = {}
+    for reading in air_quality.pollutants:
+        readings_by_key.setdefault(reading.key, []).append(reading)
+
+    sub_counts: dict[str, int] = {}
+    for sub in indian_aqi.sub_indices:
+        sub_counts[sub.pollutant_key] = sub_counts.get(sub.pollutant_key, 0) + 1
+
+    validated: dict[str, int] = {}
+    for sub in indian_aqi.sub_indices:
+        key = sub.pollutant_key
+        if sub_counts.get(key, 0) != 1:
+            continue
+        if not _validate_cpcb_metadata(
+            key,
+            sub.concentration,
+            sub.valid_hours,
+            sub.required_hours,
+            sub.sub_index,
+            sub.unit,
+            sub.averaging_period,
+            formula=sub.formula,
+            category=sub.category,
+            min_sub_index=0,
+        ):
+            continue
+        matching_readings = readings_by_key.get(key, [])
+        if len(matching_readings) > 1:
+            continue
+        if len(matching_readings) == 1:
+            reading = matching_readings[0]
+            has_cpcb_meta = any(
+                val is not None
+                for val in (
+                    reading.cpcb_sub_index,
+                    reading.cpcb_avg_value,
+                    reading.cpcb_avg_unit,
+                    reading.cpcb_averaging_period,
+                    reading.cpcb_valid_hours,
+                    reading.cpcb_required_hours,
+                )
+            )
+            if has_cpcb_meta and (
+                reading.cpcb_sub_index != sub.sub_index
+                or not _validate_cpcb_metadata(
+                    key,
+                    reading.cpcb_avg_value,
+                    reading.cpcb_valid_hours,
+                    reading.cpcb_required_hours,
+                    reading.cpcb_sub_index,
+                    reading.cpcb_avg_unit,
+                    reading.cpcb_averaging_period,
+                    formula=reading.formula,
+                    category=reading.cpcb_category,
+                    min_sub_index=0,
+                )
+            ):
+                continue
+        validated[key] = sub.sub_index
+
+    for key, matching_readings in readings_by_key.items():
+        if key in validated or sub_counts.get(key, 0) > 0:
+            continue
+        if len(matching_readings) != 1:
+            continue
+        reading = matching_readings[0]
+        if reading.status not in (DataStatus.LIVE, DataStatus.CACHED):
+            continue
+        if _validate_cpcb_metadata(
+            key,
+            reading.cpcb_avg_value,
+            reading.cpcb_valid_hours,
+            reading.cpcb_required_hours,
+            reading.cpcb_sub_index,
+            reading.cpcb_avg_unit,
+            reading.cpcb_averaging_period,
+            formula=reading.formula,
+            category=reading.cpcb_category,
+            min_sub_index=0,
+        ):
+            assert reading.cpcb_sub_index is not None
+            validated[key] = reading.cpcb_sub_index
+
+    return validated
+
+
+def _validated_cpcb_prominent_key(
+    air_quality: AirQualityOverviewResponse,
+    *,
+    envelope_available: bool,
+    is_stale: bool,
+    valid_cpcb_aqi: int | float | None,
+    cpcb_risk: RiskLevel,
+) -> str | None:
+    """Validate CPCB prominent_pollutant_key against summary, freshness, and sub-index evidence."""
+    indian_aqi = air_quality.indian_aqi
+    if not envelope_available or is_stale:
+        return None
+    if indian_aqi.status not in (DataStatus.LIVE, DataStatus.CACHED):
+        return None
+    if valid_cpcb_aqi is None or cpcb_risk in (RiskLevel.LOW, RiskLevel.UNKNOWN):
+        return None
+    expected_aqi = round_aqi_value(valid_cpcb_aqi)
+    if expected_aqi is None:
+        return None
+    if (
+        not isinstance(indian_aqi.valid_pollutant_count, int)
+        or isinstance(indian_aqi.valid_pollutant_count, bool)
+        or indian_aqi.valid_pollutant_count < 3
+    ):
+        return None
+    prominent_key = indian_aqi.prominent_pollutant_key
+    meta = CPCB_PARAMETERS.get(prominent_key) if prominent_key else None
+    if meta is None:
+        return None
+    if indian_aqi.prominent_pollutant is not None and indian_aqi.prominent_pollutant != meta.formula:
+        return None
+
+    if indian_aqi.sub_indices:
+        matching_subs = [
+            sub for sub in indian_aqi.sub_indices if sub.pollutant_key == prominent_key
+        ]
+        if len(matching_subs) != 1:
+            return None
+        matching_sub = matching_subs[0]
+        if not _validate_cpcb_evidence(
+            prominent_key,
+            matching_sub.concentration,
+            matching_sub.valid_hours,
+            matching_sub.required_hours,
+            matching_sub.sub_index,
+            matching_sub.unit,
+            matching_sub.averaging_period,
+        ):
+            return None
+        if matching_sub.sub_index != expected_aqi or _risk_from_cpcb_aqi(matching_sub.sub_index) != cpcb_risk:
+            return None
+        for other in indian_aqi.sub_indices:
+            if other.pollutant_key == prominent_key:
+                continue
+            if isinstance(other.sub_index, int) and not isinstance(other.sub_index, bool):
+                if other.sub_index > matching_sub.sub_index:
+                    return None
+                if (
+                    other.pollutant_key in _PARTICULATE_KEYS
+                    and other.sub_index == matching_sub.sub_index
+                    and _validate_cpcb_evidence(
+                        other.pollutant_key,
+                        other.concentration,
+                        other.valid_hours,
+                        other.required_hours,
+                        other.sub_index,
+                        other.unit,
+                        other.averaging_period,
+                    )
+                ):
+                    return None
+        return prominent_key
+
+    matching_readings = [
+        p for p in air_quality.pollutants if p.key == prominent_key
+    ]
+    if len(matching_readings) != 1:
+        return None
+    matching_reading = matching_readings[0]
+    if matching_reading.status not in (DataStatus.LIVE, DataStatus.CACHED):
+        return None
+    if not _validate_cpcb_evidence(
+        prominent_key,
+        matching_reading.cpcb_avg_value,
+        matching_reading.cpcb_valid_hours,
+        matching_reading.cpcb_required_hours,
+        matching_reading.cpcb_sub_index,
+        matching_reading.cpcb_avg_unit,
+        matching_reading.cpcb_averaging_period,
+    ):
+        return None
+    if (
+        matching_reading.cpcb_sub_index != expected_aqi
+        or _risk_from_cpcb_aqi(matching_reading.cpcb_sub_index) != cpcb_risk
+    ):
+        return None
+    for other_reading in air_quality.pollutants:
+        if other_reading.key == prominent_key:
+            continue
+        if (
+            other_reading.status in (DataStatus.LIVE, DataStatus.CACHED)
+            and isinstance(other_reading.cpcb_sub_index, int)
+            and not isinstance(other_reading.cpcb_sub_index, bool)
+            and other_reading.cpcb_sub_index > matching_reading.cpcb_sub_index
+        ):
+            return None
+    return prominent_key
+
+
+def _classify_pollutant_signals(
+    air_quality: AirQualityOverviewResponse,
+    *,
+    envelope_available: bool,
+    is_available: bool,
+    is_stale: bool,
+    us_risk: RiskLevel,
+    eaqi_risk: RiskLevel,
+    cpcb_risk: RiskLevel,
+    valid_cpcb_aqi: int | float | None,
+    validated_cpcb_subs: dict[str, int],
+    standalone_cpcb_risk: RiskLevel,
+    effective_risk: RiskLevel,
+) -> tuple[PollutantSignalAttribution, bool, bool, bool, bool, bool]:
+    """Classify elevated pollutant signals without adding thresholds or assuming PM safety.
+
+    Returns:
+        (attribution, pm_telemetry_complete, particulate_signal, ozone_signal, opaque_index_exceeds, standalone_pm_elevated)
+    """
+    by_key: dict[str, float] = {}
+    if envelope_available:
+        for p in air_quality.pollutants:
+            val = _valid_pollutant_value(p)
+            if val is not None:
+                by_key[p.key] = val
+
+    pm_telemetry_complete = (
+        envelope_available and ("pm2_5" in by_key) and ("pm10" in by_key)
+    )
+    pm25_risk = _risk_from_pm25(by_key.get("pm2_5"))
+    pm10_risk = _risk_from_pm10(by_key.get("pm10"))
+    no2_risk = _risk_from_no2(by_key.get("nitrogen_dioxide"))
+    o3_risk = _risk_from_ozone(by_key.get("ozone"))
+
+    cpcb_prominent = _validated_cpcb_prominent_key(
+        air_quality,
+        envelope_available=envelope_available,
+        is_stale=is_stale,
+        valid_cpcb_aqi=valid_cpcb_aqi,
+        cpcb_risk=cpcb_risk,
+    )
+    standalone_elevated_subs = (
+        {key: sub for key, sub in validated_cpcb_subs.items() if sub > 50}
+        if (valid_cpcb_aqi is None and not is_stale)
+        else {}
+    )
+    standalone_pm_elevated = (
+        any(
+            key in _PARTICULATE_KEYS and sub > 50
+            for key, sub in validated_cpcb_subs.items()
+        )
+        if not is_stale
+        else False
+    )
+    cpcb_composite_pm_conflict = (
+        (valid_cpcb_aqi is not None)
+        and (cpcb_prominent is None)
+        and standalone_pm_elevated
+    )
+
+    particulate_signal = (
+        (pm25_risk not in (RiskLevel.UNKNOWN, RiskLevel.LOW))
+        or (pm10_risk != RiskLevel.UNKNOWN)
+        or (cpcb_prominent in _PARTICULATE_KEYS)
+        or any(key in _PARTICULATE_KEYS for key in standalone_elevated_subs)
+    )
+    ozone_signal = (
+        (o3_risk != RiskLevel.UNKNOWN)
+        or (cpcb_prominent == "ozone")
+        or ("ozone" in standalone_elevated_subs)
+    )
+    other_gas_signal = (
+        (no2_risk != RiskLevel.UNKNOWN)
+        or (cpcb_prominent in _OTHER_GAS_KEYS)
+        or any(key in _OTHER_GAS_KEYS for key in standalone_elevated_subs)
+    )
+
+    standalone_gas_risk = _max_risk(
+        [
+            _risk_from_cpcb_aqi(sub)
+            for key, sub in standalone_elevated_subs.items()
+            if key in ({"ozone"} | _OTHER_GAS_KEYS)
+        ]
+    )
+    identified_gas_risk = _max_risk(
+        [
+            o3_risk if ozone_signal else RiskLevel.UNKNOWN,
+            no2_risk if other_gas_signal else RiskLevel.UNKNOWN,
+            cpcb_risk if cpcb_prominent in ({"ozone"} | _OTHER_GAS_KEYS) else RiskLevel.UNKNOWN,
+            standalone_gas_risk,
+        ]
+    )
+    cpcb_unattributed = (
+        _max_risk([cpcb_risk, standalone_cpcb_risk])
+        if (cpcb_prominent is None and not standalone_elevated_subs)
+        else RiskLevel.UNKNOWN
+    )
+    unattributed_composite_risk = _max_risk(
+        [
+            us_risk,
+            eaqi_risk,
+            cpcb_unattributed,
+        ]
+    )
+    opaque_index_exceeds = (
+        _max_risk([unattributed_composite_risk, identified_gas_risk]) != identified_gas_risk
+    )
+
+    if not is_available or effective_risk in (RiskLevel.UNKNOWN, RiskLevel.LOW):
+        return (
+            PollutantSignalAttribution.NO_DETECTED_SIGNAL_OR_UNKNOWN,
+            pm_telemetry_complete,
+            particulate_signal,
+            ozone_signal,
+            False,
+            False,
+        )
+
+    if cpcb_composite_pm_conflict and not particulate_signal:
+        return (
+            PollutantSignalAttribution.UNATTRIBUTED_COMPOSITE_AQI,
+            pm_telemetry_complete,
+            particulate_signal,
+            ozone_signal,
+            opaque_index_exceeds,
+            standalone_pm_elevated,
+        )
+
+    detected_count = int(particulate_signal) + int(ozone_signal) + int(other_gas_signal)
+    if detected_count >= 2:
+        attribution = PollutantSignalAttribution.MIXED_POLLUTANT_SIGNALS
+    elif particulate_signal:
+        attribution = PollutantSignalAttribution.PARTICULATE_SIGNAL_DETECTED
+    elif ozone_signal:
+        attribution = PollutantSignalAttribution.OZONE_SIGNAL_DETECTED
+    elif other_gas_signal:
+        attribution = PollutantSignalAttribution.OTHER_GAS_SIGNAL_DETECTED
+    else:
+        attribution = PollutantSignalAttribution.UNATTRIBUTED_COMPOSITE_AQI
+
+    return (
+        attribution,
+        pm_telemetry_complete,
+        particulate_signal,
+        ozone_signal,
+        opaque_index_exceeds,
+        standalone_pm_elevated,
+    )
 
 
 def _check_observation_staleness(
@@ -211,8 +784,8 @@ def _summarize_forecast_window(hourly_trend: list[HourlyTrendPoint]) -> dict[str
 
     with_aqi = [pt for pt in forecast_points if pt.us_aqi is not None]
     if with_aqi:
-        best = min(with_aqi, key=lambda p: p.us_aqi or 9999)
-        peak = max(with_aqi, key=lambda p: p.us_aqi or -1)
+        best = min(with_aqi, key=lambda p: p.us_aqi if p.us_aqi is not None else float("inf"))
+        peak = max(with_aqi, key=lambda p: p.us_aqi if p.us_aqi is not None else float("-inf"))
         return {
             "available": "true",
             "best_time": best.time,
@@ -220,13 +793,108 @@ def _summarize_forecast_window(hourly_trend: list[HourlyTrendPoint]) -> dict[str
             "peak_us_aqi": peak.us_aqi,
         }
 
-    best_pm = min(forecast_points, key=lambda p: p.pm2_5 or 9999)
+    best_pm = min(
+        forecast_points,
+        key=lambda p: p.pm2_5 if p.pm2_5 is not None else float("inf"),
+    )
     return {
         "available": "true",
         "best_time": best_pm.time,
         "best_us_aqi": None,
         "peak_us_aqi": None,
     }
+
+
+def _default_scale_risk_breakdown() -> dict[str, str]:
+    return {
+        "us_aqi": RiskLevel.UNKNOWN.value,
+        "european_aqi": RiskLevel.UNKNOWN.value,
+        "indian_cpcb_aqi": RiskLevel.UNKNOWN.value,
+        "pollutant_current": RiskLevel.UNKNOWN.value,
+        "standalone_cpcb": RiskLevel.UNKNOWN.value,
+    }
+
+
+def _default_cross_index_divergence() -> dict[str, Any]:
+    return {
+        "detected": False,
+        "tier_spread": 0,
+        "highest_sources": [],
+        "lowest_sources": [],
+        "compared_sources": [],
+        "explanation": None,
+    }
+
+
+def _compute_scale_diagnostics(
+    *,
+    us_risk: RiskLevel,
+    eaqi_risk: RiskLevel,
+    cpcb_risk: RiskLevel,
+    pollutant_risk: RiskLevel,
+    standalone_cpcb_risk: RiskLevel,
+    base_risk: RiskLevel,
+) -> tuple[dict[str, str], list[str], dict[str, Any]]:
+    """Build per-source risk provenance, post-coverage base drivers, and cross-index divergence."""
+    source_risks: dict[str, RiskLevel] = {
+        "us_aqi": us_risk,
+        "european_aqi": eaqi_risk,
+        "indian_cpcb_aqi": cpcb_risk,
+        "pollutant_current": pollutant_risk,
+        "standalone_cpcb": standalone_cpcb_risk,
+    }
+    scale_risk_breakdown = {key: lvl.value for key, lvl in source_risks.items()}
+
+    if base_risk == RiskLevel.UNKNOWN:
+        driving_risk_sources: list[str] = []
+    else:
+        driving_risk_sources = [
+            key for key, lvl in source_risks.items() if lvl == base_risk
+        ]
+
+    available_composite = {
+        key: source_risks[key]
+        for key in ("us_aqi", "european_aqi", "indian_cpcb_aqi")
+        if source_risks[key] != RiskLevel.UNKNOWN
+    }
+    if len(available_composite) < 2:
+        return (
+            scale_risk_breakdown,
+            driving_risk_sources,
+            _default_cross_index_divergence(),
+        )
+
+    orders = {key: _RISK_ORDER[lvl] for key, lvl in available_composite.items()}
+    max_order = max(orders.values())
+    min_order = min(orders.values())
+    tier_spread = max_order - min_order
+    detected = tier_spread >= 2
+    if tier_spread > 0:
+        highest_sources = [key for key, order in orders.items() if order == max_order]
+        lowest_sources = [key for key, order in orders.items() if order == min_order]
+    else:
+        highest_sources = []
+        lowest_sources = []
+
+    explanation = (
+        "Composite AQI risk tiers diverge by at least two levels. Indices can differ legitimately due to "
+        "averaging periods (e.g., 1-hour EAQI vs. 8-hour/24-hour standards), pollutant coverage "
+        "(such as EAQI excluding CO), or hourly versus daily smoothing; available data does not establish a single definitive cause."
+        if detected
+        else None
+    )
+    return (
+        scale_risk_breakdown,
+        driving_risk_sources,
+        {
+            "detected": detected,
+            "tier_spread": tier_spread,
+            "highest_sources": highest_sources,
+            "lowest_sources": lowest_sources,
+            "compared_sources": list(available_composite.keys()),
+            "explanation": explanation,
+        },
+    )
 
 
 @dataclass
@@ -240,8 +908,8 @@ class DecisionAssessment:
     is_sensitive_household: bool
     vulnerability_reasons: list[str]
     high_exposure_activities: list[str]
-    ventilation_posture: str  # "open_recommended", "brief_cautious", "keep_closed"
-    outdoor_play_posture: str  # "safe", "limit_intense", "avoid_prolonged", "stay_indoors", "exercise_caution_unknown"
+    ventilation_posture: str  # "open_with_local_awareness", "brief_cautious", "keep_closed"
+    outdoor_play_posture: str  # "low_risk_routine", "limit_intense", "avoid_prolonged", "stay_indoors", "exercise_caution_unknown"
     mask_recommended: bool
     missing_data_items: list[str]
     limitations: list[str]
@@ -249,6 +917,19 @@ class DecisionAssessment:
     current_conditions: CurrentConditionsSummary
     data_timestamp: str
     safety_rules_summary: list[str] = field(default_factory=list)
+    signal_attribution: PollutantSignalAttribution = (
+        PollutantSignalAttribution.NO_DETECTED_SIGNAL_OR_UNKNOWN
+    )
+    pm_telemetry_complete: bool = False
+    pollutant_evaluation_states: dict[str, PollutantEvaluationState] = field(
+        default_factory=dict
+    )
+    base_risk_level: RiskLevel = RiskLevel.UNKNOWN
+    sensitivity_escalated: bool = False
+    sensitivity_escalation_reason: str | None = None
+    scale_risk_breakdown: dict[str, str] = field(default_factory=_default_scale_risk_breakdown)
+    driving_risk_sources: list[str] = field(default_factory=list)
+    cross_index_divergence: dict[str, Any] = field(default_factory=_default_cross_index_divergence)
 
 
 class DeterministicDecisionEngine:
@@ -268,25 +949,98 @@ class DeterministicDecisionEngine:
         profile: FamilyProfile,
     ) -> DecisionAssessment:
         """Produce deterministic safety assessment and structured conditions."""
-        is_available = air_quality.data_status != DataStatus.UNAVAILABLE and (
-            air_quality.us_aqi is not None
-            or air_quality.european_aqi is not None
-            or air_quality.indian_aqi.aqi is not None
-            or any(p.value is not None for p in air_quality.pollutants)
+        envelope_available = air_quality.data_status != DataStatus.UNAVAILABLE
+        valid_us_aqi = round_aqi_value(air_quality.us_aqi) if envelope_available else None
+        valid_eaqi = round_aqi_value(air_quality.european_aqi) if envelope_available else None
+        valid_cpcb_aqi = _valid_cpcb_aqi(air_quality.indian_aqi) if envelope_available else None
+        has_valid_pollutant = envelope_available and any(
+            _valid_pollutant_value(p) is not None for p in air_quality.pollutants
         )
-
         is_stale, stale_reason = _check_observation_staleness(
             air_quality, self._settings, now=self._now_fn()
         )
 
-        us_risk = _risk_from_us_aqi(air_quality.us_aqi)
-        eaqi_risk = _risk_from_european_aqi(air_quality.european_aqi)
-        cpcb_risk = _risk_from_cpcb_aqi(air_quality.indian_aqi.aqi)
-        pollutant_risk = _risk_from_pollutants(air_quality.pollutants)
+        validated_cpcb_subs = (
+            _extract_validated_cpcb_sub_indices(
+                air_quality, envelope_available=envelope_available
+            )
+            if not is_stale
+            else {}
+        )
 
-        base_risk = _max_risk([us_risk, eaqi_risk, cpcb_risk, pollutant_risk])
+        is_available = envelope_available and (
+            valid_us_aqi is not None
+            or valid_eaqi is not None
+            or valid_cpcb_aqi is not None
+            or has_valid_pollutant
+            or bool(validated_cpcb_subs)
+        )
+
+        us_risk = _risk_from_us_aqi(valid_us_aqi) if is_available else RiskLevel.UNKNOWN
+        eaqi_risk = _risk_from_european_aqi(valid_eaqi) if is_available else RiskLevel.UNKNOWN
+        cpcb_risk = _risk_from_cpcb_aqi(valid_cpcb_aqi) if is_available else RiskLevel.UNKNOWN
+        pollutant_risk = _risk_from_pollutants(air_quality.pollutants) if is_available else RiskLevel.UNKNOWN
+        standalone_cpcb_risk = (
+            _max_risk([_risk_from_cpcb_aqi(sub_val) for sub_val in validated_cpcb_subs.values()])
+            if is_available
+            else RiskLevel.UNKNOWN
+        )
+
+        by_key: dict[str, float] = {}
+        if envelope_available:
+            for p in air_quality.pollutants:
+                val = _valid_pollutant_value(p)
+                if val is not None:
+                    by_key[p.key] = val
+
+        current_pollutant_risks = {
+            "pm2_5": _risk_from_pm25(by_key.get("pm2_5")),
+            "pm10": _risk_from_pm10(by_key.get("pm10")),
+            "nitrogen_dioxide": _risk_from_no2(by_key.get("nitrogen_dioxide")),
+            "ozone": _risk_from_ozone(by_key.get("ozone")),
+        }
+        pollutant_evaluation_states: dict[str, PollutantEvaluationState] = {}
+        for key in CORE_POLLUTANT_KEYS:
+            hourly_elevated = current_pollutant_risks.get(key, RiskLevel.UNKNOWN) not in (
+                RiskLevel.UNKNOWN,
+                RiskLevel.LOW,
+            )
+            cpcb_sub = validated_cpcb_subs.get(key)
+            if hourly_elevated or (cpcb_sub is not None and cpcb_sub > 50):
+                pollutant_evaluation_states[key] = PollutantEvaluationState.ELEVATED
+            elif cpcb_sub is not None:
+                pollutant_evaluation_states[key] = (
+                    PollutantEvaluationState.ASSESSED_BELOW_THRESHOLD
+                )
+            else:
+                pollutant_evaluation_states[key] = PollutantEvaluationState.UNASSESSED
+
+        all_core_covered_below_threshold = all(
+            pollutant_evaluation_states[key]
+            == PollutantEvaluationState.ASSESSED_BELOW_THRESHOLD
+            for key in CORE_POLLUTANT_KEYS
+        )
+
+        raw_base_risk = _max_risk(
+            [us_risk, eaqi_risk, cpcb_risk, pollutant_risk, standalone_cpcb_risk]
+        )
         if not is_available:
             base_risk = RiskLevel.UNKNOWN
+        elif raw_base_risk == RiskLevel.LOW and not all_core_covered_below_threshold:
+            base_risk = RiskLevel.UNKNOWN
+        else:
+            base_risk = raw_base_risk
+
+        scale_risk_breakdown, driving_risk_sources, cross_index_divergence = (
+            _compute_scale_diagnostics(
+                us_risk=us_risk,
+                eaqi_risk=eaqi_risk,
+                cpcb_risk=cpcb_risk,
+                pollutant_risk=pollutant_risk,
+                standalone_cpcb_risk=standalone_cpcb_risk,
+                base_risk=base_risk,
+            )
+        )
 
         vulnerability_reasons: list[str] = []
         if profile.children_count > 0:
@@ -305,45 +1059,95 @@ class DeterministicDecisionEngine:
             SensitivityLevel.HIGH,
         )
 
-        # Escalate moderate readings to sensitive_caution for high-sensitivity households
+        # Escalate moderate readings to sensitive_caution, and EAQI Very Poor (81-100) to very_high,
+        # for sensitive households without modifying base source risk attribution.
+        has_escalation_vulnerability = (
+            profile.sensitivity_level == SensitivityLevel.HIGH
+            or profile.has_respiratory_condition
+            or profile.children_count > 0
+            or profile.elderly_count > 0
+        )
         effective_risk = base_risk
-        if (
-            is_available
-            and base_risk == RiskLevel.MODERATE
-            and (
-                profile.sensitivity_level == SensitivityLevel.HIGH
-                or profile.has_respiratory_condition
-                or profile.children_count > 0
-                or profile.elderly_count > 0
-            )
-        ):
-            effective_risk = RiskLevel.SENSITIVE_CAUTION
+        sensitivity_escalated = False
+        sensitivity_escalation_reason: str | None = None
+        if is_available and has_escalation_vulnerability:
+            if base_risk == RiskLevel.MODERATE:
+                effective_risk = RiskLevel.SENSITIVE_CAUTION
+                sensitivity_escalated = True
+                sensitivity_escalation_reason = (
+                    "Household sensitivity escalated post-coverage base risk from moderate to sensitive_caution."
+                )
+            elif (
+                base_risk == RiskLevel.HIGH
+                and valid_eaqi is not None
+                and 81 <= valid_eaqi <= 100
+            ):
+                effective_risk = RiskLevel.VERY_HIGH
+                sensitivity_escalated = True
+                sensitivity_escalation_reason = (
+                    f"Household sensitivity escalated EAQI Very Poor ({valid_eaqi}) from high to very_high."
+                )
+
+        (
+            signal_attribution,
+            pm_telemetry_complete,
+            particulate_signal,
+            ozone_signal,
+            opaque_index_exceeds,
+            standalone_pm_elevated,
+        ) = _classify_pollutant_signals(
+            air_quality,
+            envelope_available=envelope_available,
+            is_available=is_available,
+            is_stale=is_stale,
+            us_risk=us_risk,
+            eaqi_risk=eaqi_risk,
+            cpcb_risk=cpcb_risk,
+            valid_cpcb_aqi=valid_cpcb_aqi,
+            validated_cpcb_subs=validated_cpcb_subs,
+            standalone_cpcb_risk=standalone_cpcb_risk,
+            effective_risk=effective_risk,
+        )
 
         # Ventilation & outdoor postures
-        if not is_available:
+        particulate_precaution_needed = (
+            particulate_signal
+            or standalone_pm_elevated
+            or signal_attribution == PollutantSignalAttribution.UNATTRIBUTED_COMPOSITE_AQI
+            or not pm_telemetry_complete
+            or opaque_index_exceeds
+        )
+        if not is_available or effective_risk == RiskLevel.UNKNOWN:
             ventilation_posture = "brief_cautious"
             outdoor_play_posture = "exercise_caution_unknown"
             mask_recommended = False
         elif effective_risk == RiskLevel.LOW:
-            ventilation_posture = "open_recommended"
-            outdoor_play_posture = "safe"
+            ventilation_posture = "open_with_local_awareness"
+            outdoor_play_posture = "low_risk_routine"
             mask_recommended = False
         elif effective_risk == RiskLevel.MODERATE:
-            ventilation_posture = "open_recommended"
-            outdoor_play_posture = "safe"
+            ventilation_posture = "open_with_local_awareness"
+            outdoor_play_posture = "low_risk_routine"
             mask_recommended = False
         elif effective_risk == RiskLevel.SENSITIVE_CAUTION:
             ventilation_posture = "brief_cautious"
             outdoor_play_posture = "limit_intense"
-            mask_recommended = profile.has_respiratory_condition or profile.sensitivity_level == SensitivityLevel.HIGH
+            mask_recommended = particulate_precaution_needed and (
+                profile.has_respiratory_condition
+                or profile.sensitivity_level == SensitivityLevel.HIGH
+            )
         elif effective_risk == RiskLevel.HIGH:
             ventilation_posture = "keep_closed"
             outdoor_play_posture = "avoid_prolonged"
-            mask_recommended = True
-        else:  # VERY_HIGH or HAZARDOUS
+            mask_recommended = particulate_precaution_needed
+        elif effective_risk in (RiskLevel.VERY_HIGH, RiskLevel.HAZARDOUS):
             ventilation_posture = "keep_closed"
             outdoor_play_posture = "stay_indoors"
-            mask_recommended = True
+            mask_recommended = particulate_precaution_needed
+        else:
+            ventilation_posture = "brief_cautious"
+            outdoor_play_posture = "exercise_caution_unknown"
+            mask_recommended = False
 
         # Identify potentially high-exposure activities
         high_exposure: list[str] = []
@@ -379,6 +1183,10 @@ class DeterministicDecisionEngine:
             high_exposure.append(
                 "Unverified outdoor exertion while live air-quality telemetry is unavailable"
             )
+        elif effective_risk == RiskLevel.UNKNOWN:
+            high_exposure.append(
+                "Unverified outdoor exertion while available partial telemetry cannot establish overall risk"
+            )
 
         # Missing data & limitations audit
         missing_data_items: list[str] = []
@@ -395,11 +1203,11 @@ class DeterministicDecisionEngine:
                 "Current and historical readings come from Open-Meteo CAMS atmospheric model estimates rather than direct street-level ground monitors."
             )
 
-        if air_quality.us_aqi is None:
+        if valid_us_aqi is None:
             missing_data_items.append("US AQI (EPA scale)")
-        if air_quality.european_aqi is None:
+        if valid_eaqi is None:
             missing_data_items.append("European AQI (EAQI)")
-        if air_quality.indian_aqi.aqi is None:
+        if valid_cpcb_aqi is None:
             reason = (
                 air_quality.indian_aqi.unavailable_reason
                 or "Required 24h/8h pollutant inputs missing for CPCB NAQI."
@@ -407,14 +1215,59 @@ class DeterministicDecisionEngine:
             missing_data_items.append("Indian CPCB AQI (NAQI)")
             limitations.append(reason)
 
-        missing_pollutants = [p.formula for p in air_quality.pollutants if p.value is None]
+        missing_pollutants = [
+            p.formula
+            for p in air_quality.pollutants
+            if not envelope_available or _valid_pollutant_value(p) is None
+        ]
         if missing_pollutants:
             missing_data_items.append("Missing pollutants: " + ", ".join(missing_pollutants))
+
+        unassessed_core = [
+            _POLLUTANT_FORMULAS[key]
+            for key in CORE_POLLUTANT_KEYS
+            if pollutant_evaluation_states.get(key) == PollutantEvaluationState.UNASSESSED
+        ]
+        if is_available and unassessed_core:
+            if raw_base_risk == RiskLevel.LOW and not all_core_covered_below_threshold:
+                limitations.append(
+                    "Overall risk remains UNKNOWN because full six-pollutant coverage is not established "
+                    f"(unassessed: {', '.join(unassessed_core)}). Scalar composite AQI or incomplete CPCB averages "
+                    "cannot confirm lower overall risk without verified component coverage (EAQI also excludes CO)."
+                )
+            elif any(k in unassessed_core for k in ("SO₂", "CO")):
+                limitations.append(
+                    "Current SO₂ and CO snapshots lack time-compatible short-term thresholds; only validated 24-hour SO₂ / 8-hour CO CPCB sub-indices can assess those gases directly."
+                )
+
+        if is_available and effective_risk == RiskLevel.LOW:
+            limitations.append(
+                "Lower detected regional risk reflects CAMS model estimates and partial CPCB averaging windows "
+                "(16–24h or 6–8h), which can miss brief or street-level pollution spikes and do not establish clean air or WHO guideline compliance."
+            )
 
         if is_stale:
             limitations.append(
                 f"Stale environmental data warning: {stale_reason}"
             )
+        if signal_attribution in (
+            PollutantSignalAttribution.OZONE_SIGNAL_DETECTED,
+            PollutantSignalAttribution.OTHER_GAS_SIGNAL_DETECTED,
+            PollutantSignalAttribution.MIXED_POLLUTANT_SIGNALS,
+        ):
+            if not pm_telemetry_complete:
+                limitations.append(
+                    "PM2.5/PM10 telemetry is incomplete or unavailable; absence of a particulate trigger does not establish safe particulate exposure."
+                )
+            elif signal_attribution in (
+                PollutantSignalAttribution.OZONE_SIGNAL_DETECTED,
+                PollutantSignalAttribution.OTHER_GAS_SIGNAL_DETECTED,
+            ):
+                limitations.append(
+                    "Standard N95/KN95 respirators filter particulate matter and do not protect against gaseous ozone, NO₂, SO₂, or CO."
+                )
+        if cross_index_divergence.get("detected") and cross_index_divergence.get("explanation"):
+            limitations.append(str(cross_index_divergence["explanation"]))
         if air_quality.api_warning and air_quality.api_warning not in " ".join(limitations):
             limitations.append(air_quality.api_warning)
 
@@ -422,44 +1275,117 @@ class DeterministicDecisionEngine:
 
         us_scale = AQIScaleReading(
             standard_name="US AQI (EPA Scale)",
-            value=air_quality.us_aqi,
-            category=air_quality.aqi_category,
-            status=air_quality.data_status if air_quality.us_aqi is not None else DataStatus.UNAVAILABLE,
-            value_kind=air_quality.telemetry_kind if air_quality.us_aqi is not None else None,
-            unavailable_reason=None if air_quality.us_aqi is not None else "US AQI reading unavailable.",
+            value=air_quality.us_aqi if valid_us_aqi is not None else None,
+            category=classify_us_aqi(air_quality.us_aqi if valid_us_aqi is not None else None),
+            status=air_quality.data_status if valid_us_aqi is not None else DataStatus.UNAVAILABLE,
+            value_kind=air_quality.telemetry_kind if valid_us_aqi is not None else None,
+            unavailable_reason=None if valid_us_aqi is not None else "US AQI reading unavailable.",
         )
         eaqi_scale = AQIScaleReading(
             standard_name="European AQI (EAQI)",
-            value=air_quality.european_aqi,
-            category=classify_european_aqi(air_quality.european_aqi),
-            status=air_quality.data_status if air_quality.european_aqi is not None else DataStatus.UNAVAILABLE,
-            value_kind=air_quality.telemetry_kind if air_quality.european_aqi is not None else None,
-            unavailable_reason=None if air_quality.european_aqi is not None else "European AQI reading unavailable.",
+            value=air_quality.european_aqi if valid_eaqi is not None else None,
+            category=classify_european_aqi(air_quality.european_aqi if valid_eaqi is not None else None),
+            status=air_quality.data_status if valid_eaqi is not None else DataStatus.UNAVAILABLE,
+            value_kind=air_quality.telemetry_kind if valid_eaqi is not None else None,
+            unavailable_reason=None if valid_eaqi is not None else "European AQI reading unavailable.",
         )
         cpcb_scale = AQIScaleReading(
             standard_name="Indian CPCB AQI (NAQI)",
-            value=air_quality.indian_aqi.aqi,
-            category=air_quality.indian_aqi.category,
-            status=air_quality.indian_aqi.status,
-            value_kind=air_quality.indian_aqi.value_kind if air_quality.indian_aqi.aqi is not None else None,
-            prominent_pollutant=air_quality.indian_aqi.prominent_pollutant,
-            unavailable_reason=air_quality.indian_aqi.unavailable_reason,
+            value=valid_cpcb_aqi,
+            category=air_quality.indian_aqi.category if valid_cpcb_aqi is not None else "Unavailable",
+            status=air_quality.indian_aqi.status if valid_cpcb_aqi is not None else DataStatus.UNAVAILABLE,
+            value_kind=air_quality.indian_aqi.value_kind if valid_cpcb_aqi is not None else None,
+            prominent_pollutant=air_quality.indian_aqi.prominent_pollutant if valid_cpcb_aqi is not None else None,
+            unavailable_reason=(
+                None
+                if valid_cpcb_aqi is not None
+                else (air_quality.indian_aqi.unavailable_reason or "Indian CPCB AQI reading unavailable.")
+            ),
         )
 
-        key_pollutants = [
-            PollutantSnapshot(
-                key=p.key,
-                formula=p.formula,
-                value=p.value,
-                unit=p.unit,
-                guideline_24h=p.guideline_24h,
-                status=p.status,
-                value_kind=p.value_kind,
-                cpcb_sub_index=p.cpcb_sub_index,
-                cpcb_category=p.cpcb_category,
+        key_pollutants: list[PollutantSnapshot] = []
+        for p in air_quality.pollutants:
+            valid_val = _valid_pollutant_value(p) if envelope_available else None
+            valid_cpcb_avg = (
+                _valid_non_negative_float(p.cpcb_avg_value) if envelope_available else None
             )
-            for p in air_quality.pollutants
-        ]
+            has_cpcb_avg = valid_cpcb_avg is not None
+            valid_hours, required_hours = _validated_hour_counts(
+                envelope_available and has_cpcb_avg,
+                p.cpcb_valid_hours,
+                p.cpcb_required_hours,
+            )
+            valid_trailing_24h = (
+                _valid_non_negative_float(p.trailing_24h_avg_value)
+                if envelope_available
+                else None
+            )
+            has_trailing_24h = valid_trailing_24h is not None
+            trailing_24h_valid_hours, trailing_24h_required_hours = _validated_hour_counts(
+                envelope_available and has_trailing_24h,
+                p.trailing_24h_valid_hours,
+                p.trailing_24h_required_hours,
+            )
+            valid_rolling_8h_max = (
+                _valid_non_negative_float(p.rolling_8h_max_24h_value)
+                if envelope_available
+                else None
+            )
+            has_rolling_8h_max = valid_rolling_8h_max is not None
+            rolling_8h_valid_windows, rolling_8h_required_windows = _validated_hour_counts(
+                envelope_available and has_rolling_8h_max,
+                p.rolling_8h_max_24h_valid_windows,
+                p.rolling_8h_max_24h_required_windows,
+            )
+            key_pollutants.append(
+                PollutantSnapshot(
+                    key=p.key,
+                    formula=p.formula,
+                    value=valid_val,
+                    unit=p.unit,
+                    guideline_24h=p.guideline_24h,
+                    status=p.status if valid_val is not None else DataStatus.UNAVAILABLE,
+                    value_kind=p.value_kind,
+                    cpcb_sub_index=p.cpcb_sub_index if envelope_available else None,
+                    cpcb_category=p.cpcb_category if envelope_available else None,
+                    cpcb_avg_value=valid_cpcb_avg,
+                    cpcb_avg_unit=p.cpcb_avg_unit if envelope_available and has_cpcb_avg else None,
+                    cpcb_averaging_period=(
+                        p.cpcb_averaging_period if envelope_available and has_cpcb_avg else None
+                    ),
+                    cpcb_valid_hours=valid_hours,
+                    cpcb_required_hours=required_hours,
+                    trailing_24h_avg_value=valid_trailing_24h,
+                    trailing_24h_avg_unit=(
+                        p.trailing_24h_avg_unit if envelope_available and has_trailing_24h else None
+                    ),
+                    trailing_24h_averaging_period=(
+                        p.trailing_24h_averaging_period
+                        if envelope_available and has_trailing_24h
+                        else None
+                    ),
+                    trailing_24h_valid_hours=trailing_24h_valid_hours,
+                    trailing_24h_required_hours=trailing_24h_required_hours,
+                    rolling_8h_max_24h_value=valid_rolling_8h_max,
+                    rolling_8h_max_24h_unit=(
+                        p.rolling_8h_max_24h_unit
+                        if envelope_available and has_rolling_8h_max
+                        else None
+                    ),
+                    rolling_8h_max_24h_unit_provenance=(
+                        p.rolling_8h_max_24h_unit_provenance
+                        if envelope_available and has_rolling_8h_max
+                        else None
+                    ),
+                    rolling_8h_max_24h_period=(
+                        p.rolling_8h_max_24h_period
+                        if envelope_available and has_rolling_8h_max
+                        else None
+                    ),
+                    rolling_8h_max_24h_valid_windows=rolling_8h_valid_windows,
+                    rolling_8h_max_24h_required_windows=rolling_8h_required_windows,
+                )
+            )
 
         current_conditions = CurrentConditionsSummary(
             location_name=air_quality.location.name,
@@ -483,13 +1409,47 @@ class DeterministicDecisionEngine:
             or "Unavailable"
         )
 
+        if mask_recommended:
+            mask_rule = (
+                "Particulate mask advisory (N95/KN95): recommended outdoors solely for particulate or unverified-PM risk "
+                "(N95/KN95 filters particles only and does NOT protect against gaseous ozone, NO2, SO2, or CO)."
+            )
+        elif signal_attribution in (
+            PollutantSignalAttribution.OZONE_SIGNAL_DETECTED,
+            PollutantSignalAttribution.OTHER_GAS_SIGNAL_DETECTED,
+            PollutantSignalAttribution.MIXED_POLLUTANT_SIGNALS,
+        ) and effective_risk in (
+            RiskLevel.SENSITIVE_CAUTION,
+            RiskLevel.HIGH,
+            RiskLevel.VERY_HIGH,
+            RiskLevel.HAZARDOUS,
+        ):
+            mask_rule = (
+                "Particulate mask advisory (N95/KN95): not recommended for ozone or gaseous signals because standard N95 respirators "
+                "do not filter gases (and no particulate trigger does not guarantee safe PM exposure)."
+            )
+        else:
+            mask_rule = (
+                "Particulate mask advisory (N95/KN95): optional/not currently required "
+                "(N95/KN95 filters particles only, not gaseous pollutants such as ozone)."
+            )
+
         safety_rules_summary = [
-            f"Deterministic risk posture: {effective_risk.value}",
+            f"Deterministic risk posture: {effective_risk.value} (post-coverage base risk: {base_risk.value})",
+            f"Pollutant signal attribution: {signal_attribution.value} (PM telemetry complete: {'yes' if pm_telemetry_complete else 'no'})",
             f"Outdoor play posture: {outdoor_play_posture}",
             f"Ventilation posture: {ventilation_posture}",
-            f"Well-fitted N95/KN95 mask advisory: {'recommended outdoors' if mask_recommended else 'optional/not currently required'}",
+            mask_rule,
+            "Never describe LOW risk or Good AQI as guaranteeing safe air, clean air, or WHO guideline compliance; CAMS model estimates and partial 6–8h/16–24h averaging windows can miss brief or street-level spikes.",
+            "Do not use visible haze or clear skies to judge invisible gases like ozone; do not treat US AQI/PM2.5-only forecasts as ozone-safe ventilation windows.",
             "Never claim masks or purifiers eliminate 100% of exposure; never claim houseplants remove indoor air pollution; never diagnose or prescribe treatment.",
         ]
+        if sensitivity_escalation_reason:
+            safety_rules_summary.append(sensitivity_escalation_reason)
+        if cross_index_divergence.get("detected"):
+            safety_rules_summary.append(
+                "Cross-index divergence detected across available composite AQI scales; explain possible averaging-period, pollutant-coverage, or smoothing differences without inventing an unverified cause."
+            )
         if is_stale:
             safety_rules_summary.append(
                 "Telemetry staleness warning: readings are stale or lack verified freshness; do not present them as confirmed current conditions."
@@ -512,6 +1472,15 @@ class DeterministicDecisionEngine:
             current_conditions=current_conditions,
             data_timestamp=data_timestamp,
             safety_rules_summary=safety_rules_summary,
+            signal_attribution=signal_attribution,
+            pm_telemetry_complete=pm_telemetry_complete,
+            pollutant_evaluation_states=pollutant_evaluation_states,
+            base_risk_level=base_risk,
+            sensitivity_escalated=sensitivity_escalated,
+            sensitivity_escalation_reason=sensitivity_escalation_reason,
+            scale_risk_breakdown=scale_risk_breakdown,
+            driving_risk_sources=driving_risk_sources,
+            cross_index_divergence=cross_index_divergence,
         )
 
     def build_fallback_response(
@@ -522,31 +1491,54 @@ class DeterministicDecisionEngine:
         question: str | None = None,
         focus_area: str = "daily_plan",
         fallback_reason: str | None = None,
+        primary_model: str | None = None,
+        attempted_models: list[str] | None = None,
     ) -> AssistantStructuredResponse:
         """Generate a complete, question-aware rule-based response when Gemini is unavailable."""
         loc = air_quality.location.name
         risk = assessment.risk_level
-        pm25 = next((p.value for p in air_quality.pollutants if p.key == "pm2_5"), None)
-        no2 = next((p.value for p in air_quality.pollutants if p.key == "nitrogen_dioxide"), None)
+        envelope_available = air_quality.data_status != DataStatus.UNAVAILABLE
+        pm25 = (
+            next(
+                (_valid_pollutant_value(p) for p in air_quality.pollutants if p.key == "pm2_5"),
+                None,
+            )
+            if envelope_available
+            else None
+        )
+        no2 = (
+            next(
+                (
+                    _valid_pollutant_value(p)
+                    for p in air_quality.pollutants
+                    if p.key == "nitrogen_dioxide"
+                ),
+                None,
+            )
+            if envelope_available
+            else None
+        )
         q_lower = (question or "").lower()
 
         # Build clear scale-separated reading snippet
         scale_parts: list[str] = []
-        rounded_us_aqi = round_aqi_value(air_quality.us_aqi)
-        if rounded_us_aqi is not None:
-            us_category = classify_us_aqi(air_quality.us_aqi)
-            scale_parts.append(f"US AQI {rounded_us_aqi} ({us_category})")
-        if air_quality.indian_aqi.aqi is not None:
-            scale_parts.append(
-                f"Indian CPCB AQI {air_quality.indian_aqi.aqi} ({air_quality.indian_aqi.category})"
-            )
-        rounded_eaqi = round_aqi_value(air_quality.european_aqi)
-        if rounded_eaqi is not None:
-            scale_parts.append(
-                f"European AQI {rounded_eaqi} ({classify_european_aqi(air_quality.european_aqi)})"
-            )
-        if pm25 is not None:
-            scale_parts.append(f"PM2.5 {pm25} μg/m³")
+        if envelope_available:
+            rounded_us_aqi = round_aqi_value(air_quality.us_aqi)
+            if rounded_us_aqi is not None:
+                us_category = classify_us_aqi(air_quality.us_aqi)
+                scale_parts.append(f"US AQI {rounded_us_aqi} ({us_category})")
+            valid_cpcb_aqi = _valid_cpcb_aqi(air_quality.indian_aqi)
+            if valid_cpcb_aqi is not None:
+                scale_parts.append(
+                    f"Indian CPCB AQI {valid_cpcb_aqi} ({air_quality.indian_aqi.category})"
+                )
+            rounded_eaqi = round_aqi_value(air_quality.european_aqi)
+            if rounded_eaqi is not None:
+                scale_parts.append(
+                    f"European AQI {rounded_eaqi} ({classify_european_aqi(air_quality.european_aqi)})"
+                )
+            if pm25 is not None:
+                scale_parts.append(f"PM2.5 {pm25} μg/m³")
         readings_text = ", ".join(scale_parts) if scale_parts else "No live readings available"
 
         # Question-aware summary
@@ -558,15 +1550,22 @@ class DeterministicDecisionEngine:
                 "prolonged outdoor exertion."
             )
         elif "child" in q_lower or "play" in q_lower:
-            if assessment.outdoor_play_posture == "safe":
+            if assessment.outdoor_play_posture == "low_risk_routine":
                 summary = (
-                    f"Rule-based guidance for {loc} ({readings_text}): Conditions are favorable for children's "
-                    "outdoor play right now, though sensitive children should still pause if irritated."
+                    f"Rule-based guidance for {loc} ({readings_text}): Detected regional model risk is currently lower "
+                    "(based on CAMS model estimates and partial averaging windows that can miss brief local spikes); "
+                    "usual outdoor play is generally reasonable away from traffic, though sensitive children should pause if irritated."
                 )
             elif assessment.outdoor_play_posture == "limit_intense":
                 summary = (
                     f"Rule-based guidance for {loc} ({readings_text}): Outdoor play should be kept short and low-intensity "
-                    "for children today. Favor cleaner midday forecast windows and avoid busy roadways."
+                    "for children today, away from busy roadways and traffic buildup."
+                )
+            elif assessment.outdoor_play_posture == "exercise_caution_unknown":
+                summary = (
+                    f"Rule-based guidance for {loc} ({readings_text}): Available telemetry is insufficient to verify overall "
+                    "outdoor air-quality risk for children. Favor brief, lower-intensity outdoor play away from traffic "
+                    "and verify local official monitoring stations before prolonged exertion."
                 )
             else:
                 summary = (
@@ -574,15 +1573,17 @@ class DeterministicDecisionEngine:
                     "under current air-quality conditions. Shift play indoors with filtered air."
                 )
         elif "ventilate" in q_lower or "window" in q_lower or focus_area == "indoor":
-            if assessment.ventilation_posture == "open_recommended":
+            if assessment.ventilation_posture == "open_with_local_awareness":
                 summary = (
-                    f"Rule-based guidance for {loc} ({readings_text}): Brief cross-ventilation is suitable right now, "
-                    "especially away from busy traffic corridors."
+                    f"Rule-based guidance for {loc} ({readings_text}): Detected regional model risk is currently lower; "
+                    "brief cross-ventilation is reasonable away from idling traffic and local smoke, though model averages "
+                    "may miss brief street-level spikes."
                 )
             elif assessment.ventilation_posture == "brief_cautious":
                 summary = (
-                    f"Rule-based guidance for {loc} ({readings_text}): Keep windows mostly closed during peak smog/traffic "
-                    "hours; use brief 10-15 minute ventilation only when outdoor haze dips and pair with indoor filtration."
+                    f"Rule-based guidance for {loc} ({readings_text}): Keep windows mostly closed; if brief airing is necessary "
+                    "to refresh stale indoor air, limit opening to 10–15 minutes away from traffic and combustion sources, noting "
+                    "invisible gases such as ozone cannot be judged visually."
                 )
             else:
                 summary = (
@@ -594,6 +1595,12 @@ class DeterministicDecisionEngine:
                 f"Rule-based guidance for {loc} ({readings_text}): Shifting from private fuel vehicles to enclosed metro/bus "
                 "transit or carpooling reduces personal traffic-corridor exposure and cuts household tailpipe emissions."
             )
+        elif risk == RiskLevel.UNKNOWN:
+            summary = (
+                f"Rule-based guidance for {loc} ({readings_text}): Household risk posture is UNKNOWN because available "
+                "partial readings are insufficient to establish overall air-quality risk. Exercise caution with prolonged "
+                "outdoor exertion for sensitive members and check local official stations before intense activity."
+            )
         else:
             summary = (
                 f"Rule-based guidance for {loc} ({readings_text}): Household risk posture is "
@@ -601,7 +1608,7 @@ class DeterministicDecisionEngine:
                 + (
                     "Prioritize indoor air protection and shorter, well-timed outdoor trips."
                     if risk in (RiskLevel.SENSITIVE_CAUTION, RiskLevel.HIGH, RiskLevel.VERY_HIGH, RiskLevel.HAZARDOUS)
-                    else "Normal routines are broadly suitable with standard traffic-corridor awareness."
+                    else "Detected regional risk is lower; standard routines can proceed with roadside traffic awareness, noting modeled partial-window estimates do not establish WHO guideline compliance."
                 )
             )
         if assessment.is_stale and assessment.air_quality_available:
@@ -627,13 +1634,19 @@ class DeterministicDecisionEngine:
                 )
             )
         elif assessment.outdoor_play_posture in ("avoid_prolonged", "stay_indoors"):
+            forecast_metric_label = (
+                "US AQI"
+                if assessment.forecast_summary.get("best_us_aqi") is not None
+                else "PM2.5"
+            )
             recommendations.append(
                 RecommendationItem(
                     title="Move Outdoor Play & Exercise Indoors Today",
                     description=(
                         f"Avoid strenuous outdoor activity in {loc}. "
                         + (
-                            f"If brief outdoor time is unavoidable, check forecast hours around {assessment.forecast_summary['best_time']}."
+                            f"If brief outdoor time is unavoidable, lowest modeled {forecast_metric_label} hour is around {assessment.forecast_summary['best_time']} "
+                            "(ozone forecast coverage excluded; do not treat as an ozone-safe ventilation window)."
                             if assessment.forecast_summary.get("best_time")
                             else "Keep essential outdoor trips brief and away from main roads."
                         )
@@ -648,90 +1661,128 @@ class DeterministicDecisionEngine:
                 RecommendationItem(
                     title="Shorten Outdoor Play & Avoid Traffic Corridors",
                     description=(
-                        "Choose lower-intensity outdoor play in parks away from busy roads and schedule around "
-                        f"your family routine ({profile.outdoor_activity_schedule or 'midday cleaner hours'})."
+                        "Choose lower-intensity outdoor play in parks away from busy roads and monitor local conditions "
+                        f"around your family routine ({profile.outdoor_activity_schedule or 'when exertion can stay light'})."
                     ),
                     priority=PriorityLevel.MEDIUM,
-                    reason="Moderate-to-sensitive pollution elevates breathing rates during vigorous exertion.",
-                    expected_benefit="Allows light outdoor activity while limiting deep-lung particle deposition.",
+                    reason="Elevated pollution or gas/particulate triggers increase respiratory dose during vigorous exertion.",
+                    expected_benefit="Allows light outdoor activity while limiting inhaled pollutant dose.",
+                )
+            )
+        elif assessment.outdoor_play_posture == "exercise_caution_unknown":
+            recommendations.append(
+                RecommendationItem(
+                    title="Exercise Caution With Partial Air Quality Telemetry",
+                    description=(
+                        f"Available partial readings in {loc} are insufficient to confirm overall outdoor risk. "
+                        "Keep prolonged strenuous exertion moderate for sensitive members and verify local conditions."
+                    ),
+                    priority=PriorityLevel.MEDIUM,
+                    reason="Partial telemetry cannot verify complete AQI exposure risk.",
+                    expected_benefit="Encourages proportionate caution without overstating safety when overall risk is unknown.",
                 )
             )
         else:
             recommendations.append(
                 RecommendationItem(
-                    title="Normal Outdoor Routines Suitable",
+                    title="Standard Outdoor Routines With Local Awareness",
                     description=(
-                        f"Outdoor activities in {loc} are generally safe at current levels; stay alert for local smoke or roadside exhaust."
+                        f"Detected regional model risk in {loc} is currently lower, though CAMS estimates and partial 6–8h/16–24h "
+                        "averaging windows can miss brief or street-level pollution spikes and do not prove WHO compliance; stay alert for local smoke or roadside exhaust."
                     ),
                     priority=PriorityLevel.LOW,
-                    reason=f"Available AQI scales indicate {risk.value.replace('_', ' ')} risk.",
-                    expected_benefit="Supports healthy outdoor movement with minimal respiratory strain.",
+                    reason=f"Assessed regional indicators report {risk.value.replace('_', ' ')} detected risk.",
+                    expected_benefit="Supports outdoor movement while maintaining local smoke and traffic awareness.",
                 )
             )
 
         # 2. Indoor air & ventilation recommendation
         if assessment.ventilation_posture == "keep_closed":
             purifier_tip = (
-                "Run your HEPA air purifier continuously on medium-to-high in the primary living/sleeping room."
+                "Run your HEPA purifier continuously for airborne particles (noting HEPA does not remove gaseous ozone or NO₂; "
+                "dedicated sorbent carbon media is required for gases, without guaranteed removal)."
                 if profile.has_air_purifier
                 else "Use kitchen exhaust fans when cooking, damp-mop dust instead of dry sweeping, and avoid incense or smoke indoors."
             )
             recommendations.append(
                 RecommendationItem(
                     title="Keep Windows Closed & Protect Indoor Air",
-                    description=f"Seal exterior drafts during elevated smog. {purifier_tip} Note that air cleaners reduce—but do not eliminate—all indoor particles.",
+                    description=f"Keep exterior windows and doors closed while outdoor pollution is elevated. {purifier_tip} Air cleaners reduce—but do not eliminate—all exposure.",
                     priority=PriorityLevel.HIGH,
-                    reason=f"Outdoor particulate levels ({readings_text}) can rapidly infiltrate unsealed rooms.",
-                    expected_benefit="Reduces indoor PM2.5 accumulation while household members are indoors.",
+                    reason=f"Outdoor pollutant levels ({readings_text}) can infiltrate indoor rooms.",
+                    expected_benefit="Reduces indoor pollution accumulation while household members remain indoors.",
                 )
             )
         elif assessment.ventilation_posture == "brief_cautious":
             recommendations.append(
                 RecommendationItem(
-                    title="Time Ventilation to Lower-Smog Midday Windows",
+                    title="Keep Windows Mostly Closed & Limit Brief Airing",
                     description=(
-                        "Avoid opening windows during early-morning or evening inversion/traffic peaks. "
-                        "Use brief cross-ventilation only when outdoor air looks clearer, and run filtration afterward if available."
+                        "Keep windows mostly closed and avoid relying on fixed times of day or clear-sky appearance. "
+                        "If brief airing (about 10–15 minutes) is necessary to refresh stale indoor air, keep it away from traffic "
+                        "and combustion sources—clear skies do not prove invisible gases like ozone are absent."
                     ),
                     priority=PriorityLevel.MEDIUM,
-                    reason="Controlled window timing balances fresh air exchange against outdoor PM2.5 intrusion.",
-                    expected_benefit="Limits indoor CO₂ buildup without pulling peak winter smog indoors.",
+                    reason="Brief cautious airing avoids stagnant indoor air while limiting outdoor particulate and gas intrusion.",
+                    expected_benefit="Balances brief indoor air exchange against outdoor pollution intrusion without assuming fixed time-of-day safety.",
                 )
             )
         else:
             recommendations.append(
                 RecommendationItem(
-                    title="Cross-Ventilate Living Spaces",
+                    title="Cross-Ventilate Living Spaces With Local Awareness",
                     description=(
-                        "Open opposite windows for 15–30 minutes to refresh indoor air, ideally away from idling traffic."
+                        "Open opposite windows for 15–30 minutes to refresh indoor air while detected regional risk is lower, "
+                        "away from idling traffic and local smoke (model estimates can miss brief street-level spikes)."
                     ),
                     priority=PriorityLevel.LOW,
-                    reason="Outdoor air quality is currently within lower-risk bounds or requires cautious brief exchange.",
-                    expected_benefit="Clears indoor cooking fumes and CO₂ buildup naturally.",
+                    reason="Assessed regional model indicators show lower detected risk, though brief street-level spikes may go undetected.",
+                    expected_benefit="Clears indoor cooking fumes and CO₂ buildup naturally while maintaining local traffic/smoke awareness.",
                 )
             )
 
         # 3. Commute & sustainable alternative recommendation
         commute_label = profile.commute_method.value.replace("_", " ")
+        if assessment.mask_recommended:
+            mask_commute_note = (
+                "during elevated particulate or unverified composite risk, wear a well-fitted N95/KN95 mask outdoors for particulate filtration "
+                "(masks do not protect against gaseous ozone or gases and do not eliminate 100% of exposure)."
+            )
+            commute_description = (
+                f"Current commute mode is {commute_label}. Enclosed metro/bus transit or carpooling reduces corridor inhalation; {mask_commute_note}"
+            )
+        elif assessment.signal_attribution in (
+            PollutantSignalAttribution.OZONE_SIGNAL_DETECTED,
+            PollutantSignalAttribution.OTHER_GAS_SIGNAL_DETECTED,
+            PollutantSignalAttribution.MIXED_POLLUTANT_SIGNALS,
+        ) and risk in (
+            RiskLevel.SENSITIVE_CAUTION,
+            RiskLevel.HIGH,
+            RiskLevel.VERY_HIGH,
+            RiskLevel.HAZARDOUS,
+        ):
+            commute_description = (
+                f"Current commute mode is {commute_label}. Standard N95/KN95 masks filter particles, not ozone or gases; "
+                "favor enclosed low-exposure transit or shorter lower-exertion routes when gas signals are elevated."
+            )
+        else:
+            commute_description = (
+                f"Current commute mode is {commute_label}. Combine errands, favor metro/bus, walking/cycling on low-traffic side streets, "
+                "or carpooling to reduce local NO₂ and particulate emissions."
+            )
+        if assessment.signal_attribution == PollutantSignalAttribution.UNATTRIBUTED_COMPOSITE_AQI:
+            commute_reason = "Elevated composite AQI does not identify the driving pollutant; reducing roadside traffic exposure protects against unattributed particulates or gases."
+        else:
+            commute_reason = (
+                f"Road traffic raises roadside PM2.5 and NO₂"
+                + (f" (current NO₂: {no2} μg/m³)." if no2 is not None else ".")
+            )
         recommendations.append(
             RecommendationItem(
                 title="Choose Low-Exposure & Low-Emission Commute Habits",
-                description=(
-                    (
-                        f"Current commute mode is {commute_label}. During elevated smog, enclosed metro/bus transit or carpooling "
-                        "reduces roadside inhalation; wear a well-fitted N95/KN95 mask outdoors when smog is high (masks reduce exposure but do not eliminate 100%)."
-                    )
-                    if assessment.mask_recommended
-                    else (
-                        f"Current commute mode is {commute_label}. Combine errands, favor metro/bus, walking/cycling on low-traffic side streets, "
-                        "or carpooling to reduce local NO₂ and particulate emissions."
-                    )
-                ),
+                description=commute_description,
                 priority=PriorityLevel.HIGH if assessment.mask_recommended else PriorityLevel.MEDIUM,
-                reason=(
-                    f"Road traffic raises roadside PM2.5 and NO₂"
-                    + (f" (current NO₂: {no2} μg/m³)." if no2 is not None else ".")
-                ),
+                reason=commute_reason,
                 expected_benefit="Lowers both personal corridor exposure and neighborhood tailpipe emissions.",
             )
         )
@@ -740,7 +1791,7 @@ class DeterministicDecisionEngine:
         indoor_actions: list[str] = []
         if profile.has_air_purifier:
             indoor_actions.append(
-                "Run your air purifier in bedrooms and main living areas with doors closed; keep filters clean (reduces indoor particulates, though it does not eliminate all exposure)."
+                "Run your air purifier in bedrooms and main living areas with doors closed; true-HEPA media captures particulates (not gaseous ozone/NO₂), and no filter removes 100% of exposure."
             )
         else:
             indoor_actions.append(
@@ -749,11 +1800,15 @@ class DeterministicDecisionEngine:
         indoor_actions.append(
             "Use damp cloths and mops for cleaning so settled particulate dust is not kicked back into indoor air."
         )
-        if assessment.ventilation_posture == "open_recommended":
-            indoor_actions.append("Cross-ventilate away from main roads during cleaner daytime hours.")
+        if assessment.ventilation_posture == "open_with_local_awareness":
+            indoor_actions.append("Cross-ventilate away from idling traffic and local smoke sources while detected regional risk stays lower.")
+        elif assessment.ventilation_posture == "keep_closed":
+            indoor_actions.append(
+                "Keep exterior windows closed and seal large door/window gaps while outdoor pollution remains elevated."
+            )
         else:
             indoor_actions.append(
-                "Keep exterior windows closed during peak morning/evening smog and seal large door/window gaps."
+                "Keep windows mostly closed; if brief airing (10–15 minutes) is needed, keep it away from traffic and note invisible gases like ozone cannot be detected visually."
             )
 
         outdoor_actions: list[str] = []
@@ -765,16 +1820,40 @@ class DeterministicDecisionEngine:
             outdoor_actions.append(
                 "Keep outdoor sessions brief and moderate-paced; avoid busy intersections and construction dust."
             )
+        elif assessment.outdoor_play_posture == "exercise_caution_unknown":
+            outdoor_actions.append(
+                "Available partial telemetry cannot verify overall AQI risk; keep strenuous outdoor exertion moderate and avoid heavy traffic corridors."
+            )
         else:
-            outdoor_actions.append("Outdoor walks and play are suitable; prefer green corridors away from heavy traffic.")
+            outdoor_actions.append(
+                "Lower detected regional risk supports usual outdoor walks and play; prefer green corridors away from heavy traffic and stop if smoke or irritation occurs."
+            )
 
         if assessment.mask_recommended:
             outdoor_actions.append(
-                "Wear a snug, well-fitted N95/KN95/FFP2 mask for unavoidable outdoor commutes (note: masks reduce particle inhalation when fitted properly, but do not guarantee zero exposure)."
+                "Wear a snug, well-fitted N95/KN95/FFP2 mask for unavoidable outdoor particulate exposure (note: particulate masks do not filter gaseous ozone/NO₂ and do not guarantee zero exposure)."
+            )
+        elif assessment.signal_attribution in (
+            PollutantSignalAttribution.OZONE_SIGNAL_DETECTED,
+            PollutantSignalAttribution.OTHER_GAS_SIGNAL_DETECTED,
+            PollutantSignalAttribution.MIXED_POLLUTANT_SIGNALS,
+        ) and risk in (
+            RiskLevel.SENSITIVE_CAUTION,
+            RiskLevel.HIGH,
+            RiskLevel.VERY_HIGH,
+            RiskLevel.HAZARDOUS,
+        ):
+            outdoor_actions.append(
+                "Standard N95/KN95 masks filter particles rather than ozone or gaseous pollutants; minimize intense outdoor exertion while gas signals are elevated."
             )
         if assessment.forecast_summary.get("best_time"):
+            forecast_metric_label = (
+                "US AQI"
+                if assessment.forecast_summary.get("best_us_aqi") is not None
+                else "PM2.5"
+            )
             outdoor_actions.append(
-                f"Forecast check: lowest upcoming modeled AQI window appears around {assessment.forecast_summary['best_time']}."
+                f"Forecast check: lowest upcoming modeled {forecast_metric_label} hour is around {assessment.forecast_summary['best_time']} (ozone forecast coverage excluded; do not treat as an ozone-safe ventilation window)."
             )
 
         sustainable_alternatives = [
@@ -805,7 +1884,7 @@ class DeterministicDecisionEngine:
             sustainable_alternatives=sustainable_alternatives,
             reasoning=" ".join(reasoning_parts),
             estimated_environmental_impact=(
-                "Replacing 2 short urban car/two-wheeler trips per week with metro, bus, carpooling, or walking on clean days "
+                "Replacing 2 short urban car/two-wheeler trips per week with metro, bus, carpooling, or walking when outdoor conditions permit "
                 "helps reduce neighborhood tailpipe NO₂ and fine particulate emissions, especially during stagnant winter air."
             ),
             limitations=assessment.limitations,
@@ -813,5 +1892,8 @@ class DeterministicDecisionEngine:
             response_source=ResponseSourceMode.RULE_BASED_FALLBACK,
             is_ai_generated=False,
             model_used=None,
+            primary_model=primary_model,
+            model_fallback_used=False,
+            attempted_models=list(attempted_models or []),
             fallback_reason=fallback_reason,
         )

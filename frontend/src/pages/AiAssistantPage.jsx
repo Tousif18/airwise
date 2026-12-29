@@ -215,7 +215,9 @@ const buildLocationPayload = () => {
                 >
                   <KeyRound className="h-3 w-3" />
                   {geminiConfigured
-                    ? `Gemini Ready (${assistantStatus?.gemini_model || assistantStatus?.model || "gemini-2.5-flash"})`
+                    ? assistantStatus?.gemini_model || assistantStatus?.model
+                      ? `Gemini Ready (${assistantStatus.gemini_model || assistantStatus.model})`
+                      : "Gemini Ready"
                     : "Rule-Based Fallback Mode"}
                 </span>
               </div>

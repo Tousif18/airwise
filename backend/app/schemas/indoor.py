@@ -140,6 +140,9 @@ class IndoorAdvisorResponse(BaseModel):
     response_source: ResponseSourceMode
     is_ai_generated: bool
     model_used: str | None = None
+    primary_model: str | None = None
+    model_fallback_used: bool = False
+    attempted_models: list[str] = Field(default_factory=list)
     fallback_reason: str | None = None
     disclaimer: str = (
         "Informational indoor air-quality guidance only — not medical advice, diagnosis, or treatment."

@@ -2,10 +2,89 @@
 
 from typing import Any
 
-from app.schemas.air_quality import AirQualityOverviewResponse, DataStatus, ValueKind
-from app.schemas.assistant import ChatTurn
+from app.schemas.air_quality import AirQualityOverviewResponse, ValueKind
+from app.schemas.assistant import ChatTurn, PollutantSnapshot
 from app.schemas.family import FamilyProfile
 from app.services.decision_engine import DecisionAssessment, classify_european_aqi
+
+
+def serialize_pollutant_context_entry(p: PollutantSnapshot) -> dict[str, Any]:
+    """Serialize a validated pollutant snapshot, keeping current estimates separate from CPCB averages."""
+    has_cpcb_data = p.cpcb_avg_value is not None or p.cpcb_sub_index is not None
+    has_trailing_24h = p.trailing_24h_avg_value is not None
+    has_rolling_8h_max = p.rolling_8h_max_24h_value is not None
+    return {
+        "key": p.key,
+        "formula": p.formula,
+        "current_hourly_model_estimate": p.value,
+        "value": p.value,
+        "value_role": "current_hourly_model_estimate",
+        "unit": p.unit,
+        "who_guideline_reference": p.guideline_24h,
+        "who_guideline_period": (
+            ("8-hr daily max" if p.key == "ozone" else "24-hr avg")
+            if p.guideline_24h is not None
+            else None
+        ),
+        "status": p.status.value,
+        "value_kind": p.value_kind.value,
+        "cpcb_average": (
+            {
+                "value": p.cpcb_avg_value,
+                "unit": p.cpcb_avg_unit,
+                "averaging_period": p.cpcb_averaging_period,
+                "valid_hours": p.cpcb_valid_hours,
+                "required_hours": p.cpcb_required_hours,
+                "sub_index": p.cpcb_sub_index,
+                "category": p.cpcb_category,
+                "who_compliance_note": (
+                    "Model-derived CPCB trailing average only; CPCB valid-hour completeness "
+                    "does not establish WHO guideline compliance."
+                ),
+            }
+            if has_cpcb_data
+            else None
+        ),
+        "trailing_24h_average": (
+            {
+                "value": p.trailing_24h_avg_value,
+                "unit": p.trailing_24h_avg_unit,
+                "averaging_period": p.trailing_24h_averaging_period,
+                "valid_hours": p.trailing_24h_valid_hours,
+                "required_hours": p.trailing_24h_required_hours,
+                "who_compliance_note": (
+                    "Model-derived 24-hour trailing arithmetic mean only; minimum valid-hour "
+                    "capture does not establish official WHO guideline compliance."
+                ),
+            }
+            if has_trailing_24h
+            else None
+        ),
+        "rolling_8h_max_24h_average": (
+            {
+                "value": p.rolling_8h_max_24h_value,
+                "unit": p.rolling_8h_max_24h_unit,
+                "unit_provenance": p.rolling_8h_max_24h_unit_provenance,
+                "averaging_period": p.rolling_8h_max_24h_period,
+                "valid_windows": p.rolling_8h_max_24h_valid_windows,
+                "required_windows": p.rolling_8h_max_24h_required_windows,
+                "who_compliance_note": (
+                    "Model-derived trailing-24-hour peak of rolling 8-hour ozone averages only; "
+                    "this is not a calendar-day MDA8, not a ground-monitor observation, and "
+                    "does not establish WHO annual 99th-percentile guideline compliance."
+                ),
+            }
+            if has_rolling_8h_max
+            else None
+        ),
+        "cpcb_sub_index": p.cpcb_sub_index,
+        "cpcb_category": p.cpcb_category,
+        "cpcb_avg_value": p.cpcb_avg_value,
+        "cpcb_avg_unit": p.cpcb_avg_unit,
+        "cpcb_averaging_period": p.cpcb_averaging_period,
+        "cpcb_valid_hours": p.cpcb_valid_hours,
+        "cpcb_required_hours": p.cpcb_required_hours,
+    }
 
 
 def build_ai_context(
@@ -23,24 +102,17 @@ def build_ai_context(
     """
     observed_available = air_quality.telemetry_kind == ValueKind.OBSERVED and assessment.air_quality_available
     estimated_pollutants = [
-        {
-            "key": p.key,
-            "formula": p.formula,
-            "value": p.value,
-            "unit": p.unit,
-            "who_24h_guideline": p.guideline_24h,
-            "status": p.status.value,
-            "value_kind": p.value_kind.value,
-            "cpcb_sub_index": p.cpcb_sub_index,
-            "cpcb_category": p.cpcb_category,
-            "cpcb_averaging_period": p.cpcb_averaging_period,
-        }
-        for p in air_quality.pollutants
+        serialize_pollutant_context_entry(p)
+        for p in assessment.current_conditions.key_pollutants
         if p.value is not None
+        or p.cpcb_avg_value is not None
+        or p.cpcb_sub_index is not None
+        or p.trailing_24h_avg_value is not None
+        or p.rolling_8h_max_24h_value is not None
     ]
     missing_pollutants = [
         {"key": p.key, "formula": p.formula, "status": "missing_or_unavailable"}
-        for p in air_quality.pollutants
+        for p in assessment.current_conditions.key_pollutants
         if p.value is None
     ]
 
@@ -68,6 +140,7 @@ def build_ai_context(
             "value": air_quality.european_aqi,
             "category": classify_european_aqi(air_quality.european_aqi),
             "value_kind": air_quality.telemetry_kind.value if air_quality.european_aqi is not None else "missing",
+            "note": "1-hour EAQI scale (excludes CO); native EEA category is separate from US AQI, CPCB NAQI, and AirWise internal risk_level.",
         },
         "indian_cpcb_naqi": {
             "available": air_quality.indian_aqi.aqi is not None,
@@ -156,6 +229,18 @@ def build_ai_context(
         "aqi_standards": aqi_standards,
         "deterministic_decision_engine": {
             "risk_level": assessment.risk_level.value,
+            "base_risk_level": assessment.base_risk_level.value,
+            "sensitivity_escalated": assessment.sensitivity_escalated,
+            "sensitivity_escalation_reason": assessment.sensitivity_escalation_reason,
+            "scale_risk_breakdown": assessment.scale_risk_breakdown,
+            "driving_risk_sources": assessment.driving_risk_sources,
+            "cross_index_divergence": assessment.cross_index_divergence,
+            "signal_attribution": assessment.signal_attribution.value,
+            "pm_telemetry_complete": assessment.pm_telemetry_complete,
+            "pollutant_evaluation_states": {
+                key: state.value
+                for key, state in assessment.pollutant_evaluation_states.items()
+            },
             "is_sensitive_household": assessment.is_sensitive_household,
             "vulnerability_reasons": assessment.vulnerability_reasons,
             "ventilation_posture": assessment.ventilation_posture,

@@ -5,7 +5,7 @@
 AirWise is an AI-powered urban air quality assistant built for the **Google Developers × Hack2Skill PromptWars Virtual Challenge 06**. It helps people understand outdoor air quality, assess household sensitivity, make safer day-to-day decisions, and adopt practical actions to reduce exposure to air pollution.
 
 <p align="center">
-  <a href="https://airwise-frontend-rftk1wvcx-tousif15.vercel.app/"><strong>Live Application</strong></a> ·
+  <a href="https://airwise-frontend-pi.vercel.app/"><strong>Live Application</strong></a> ·
   <a href="https://airwise-backend-j2g7.onrender.com/docs"><strong>API Documentation</strong></a> ·
   <a href="docs/architecture.md"><strong>Architecture</strong></a>
 </p>
@@ -31,7 +31,7 @@ The application combines live and cached environmental data with deterministic d
 
 | Component | Link |
 |---|---|
-| Frontend | [Open AirWise](https://airwise-frontend-rftk1wvcx-tousif15.vercel.app/) |
+| Frontend | [Open AirWise](https://airwise-frontend-pi.vercel.app/) |
 | Backend API | [Open API](https://airwise-backend-j2g7.onrender.com/) |
 | Swagger documentation | [Explore endpoints](https://airwise-backend-j2g7.onrender.com/docs) |
 | Health check | [Check API health](https://airwise-backend-j2g7.onrender.com/api/v1/health) |

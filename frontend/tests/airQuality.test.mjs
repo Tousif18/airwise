@@ -2,6 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   formatAqiScaleDisplay,
+  formatFetchedLabel,
+  formatObservationTime,
+  formatTimestamp,
   getAqiAppearance,
   roundAqiValue,
 } from "../src/utils/airQuality.js";
@@ -142,4 +145,16 @@ test("formatAqiScaleDisplay rounds US AQI and EAQI consistently while leaving CP
     }),
     "Unavailable"
   );
+});
+
+test("formatFetchedLabel formats local fetched time without misleading UTC suffix while keeping observation time intact", () => {
+  const sampleFetchedIso = "2026-12-29T18:00:00Z";
+  const expectedLocal = formatTimestamp(sampleFetchedIso);
+  const label = formatFetchedLabel(sampleFetchedIso);
+
+  assert.equal(label, `Fetched: ${expectedLocal}`);
+  assert.doesNotMatch(label, /UTC/i);
+  assert.equal(formatFetchedLabel(null), null);
+  assert.equal(formatFetchedLabel("not-a-timestamp"), null);
+  assert.equal(formatObservationTime("2026-12-29T23:30"), "2026-12-29 23:30");
 });

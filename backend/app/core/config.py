@@ -65,12 +65,12 @@ class Settings(BaseSettings):
     gemini_api_key: str | None = None
     gemini_model: str = "gemini-3.8-flash"
     gemini_fallback_models_raw: str = Field(
-        default="gemini-3.5-flash,gemini-3.5-flash-lite",
+        default="gemini-3.5-flash-lite,gemini-3.5-flash",
         alias="GEMINI_FALLBACK_MODELS",
     )
-    gemini_timeout_seconds: float = 25.0
+    gemini_timeout_seconds: float = 14.0
     gemini_total_timeout_seconds: float = Field(
-        default=55.0,
+        default=45.0,
         gt=0,
         alias="GEMINI_TOTAL_TIMEOUT_SECONDS",
     )

@@ -19,6 +19,8 @@ from app.services.open_meteo import (
     DEFAULT_OBSERVATION_FUTURE_TOLERANCE_MINUTES,
     OpenMeteoAirQualityService,
     _find_past_slice_end,
+    compute_trailing_24h_average,
+    compute_trailing_24h_rolling_8h_max,
     evaluate_observation_staleness,
     parse_open_meteo_timestamp,
     resolve_observation_tzinfo,
@@ -1438,3 +1440,982 @@ async def test_duplicate_hourly_timestamps_stop_cpcb_prefix_and_preserve_valid_s
 
     assert res_short.indian_aqi.status == DataStatus.UNAVAILABLE
     assert res_short.indian_aqi.aqi is None
+
+
+@pytest.mark.asyncio
+async def test_eaqi_only_upstream_payload_is_classified_as_live() -> None:
+    fixed_now = datetime(2026, 12, 13, 13, 0, tzinfo=timezone.utc)
+    loc = LocationOption(
+        id="kolkata-in",
+        name="Kolkata",
+        country="India",
+        latitude=22.5726,
+        longitude=88.3639,
+        timezone="Asia/Kolkata",
+    )
+    payload_eaqi_only = {
+        "timezone": "Asia/Kolkata",
+        "utc_offset_seconds": 19800,
+        "current": {
+            "time": "2026-12-13T18:00",
+            "european_aqi": 42.0,
+        },
+        "hourly": {"time": []},
+    }
+    service = OpenMeteoAirQualityService(
+        Settings(air_quality_observation_stale_minutes=180),
+        now_fn=lambda: fixed_now,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=payload_eaqi_only))
+    ) as client:
+        res = await service.get_air_quality(loc, client=client)
+
+    assert res.data_status == DataStatus.LIVE
+    assert res.is_stale is False
+    assert res.european_aqi == 42.0
+    assert res.us_aqi is None
+    assert res.aqi_category == "Unavailable"
+    assert res.indian_aqi.status == DataStatus.UNAVAILABLE
+    assert res.error_code is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unit_variant", ["μg/m³", "µg/m³", "ug/m3", " UG/M3 "])
+async def test_equivalent_microgram_units_normalize_and_allow_cpcb_co_conversion(
+    unit_variant: str,
+) -> None:
+    fixed_now = datetime(2026, 12, 13, 13, 0, tzinfo=timezone.utc)
+    loc = LocationOption(
+        id="kolkata-in",
+        name="Kolkata",
+        country="India",
+        latitude=22.5726,
+        longitude=88.3639,
+        timezone="Asia/Kolkata",
+    )
+    hourly_block = _build_hourly_block(
+        datetime(2026, 12, 12, 19, 0),
+        24,
+        pm2_5=30.0,
+        pm10=50.0,
+        no2=40.0,
+        co=2000.0,
+    )
+    payload = {
+        "timezone": "Asia/Kolkata",
+        "utc_offset_seconds": 19800,
+        "current_units": {
+            "pm2_5": unit_variant,
+            "pm10": unit_variant,
+            "nitrogen_dioxide": unit_variant,
+            "carbon_monoxide": unit_variant,
+        },
+        "current": {
+            "time": "2026-12-13T18:00",
+            "us_aqi": 88,
+            "pm2_5": 30.0,
+            "pm10": 50.0,
+            "nitrogen_dioxide": 40.0,
+            "carbon_monoxide": 2000.0,
+        },
+        "hourly_units": {
+            "pm2_5": unit_variant,
+            "pm10": unit_variant,
+            "nitrogen_dioxide": unit_variant,
+            "ozone": unit_variant,
+            "sulphur_dioxide": unit_variant,
+            "carbon_monoxide": unit_variant,
+        },
+        "hourly": hourly_block,
+    }
+    service = OpenMeteoAirQualityService(
+        Settings(air_quality_cache_ttl_seconds=300, air_quality_observation_stale_minutes=180),
+        now_fn=lambda: fixed_now,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=payload))
+    ) as client:
+        live_res = await service.get_air_quality(loc, client=client)
+        cached_res = await service.get_air_quality(loc, client=client)
+
+    for res in (live_res, cached_res):
+        by_key = {p.key: p for p in res.pollutants}
+        assert by_key["pm2_5"].unit == "μg/m³"
+        assert by_key["pm2_5"].cpcb_avg_value == 30.0
+        assert by_key["pm2_5"].cpcb_avg_unit == "μg/m³"
+        assert by_key["pm2_5"].cpcb_averaging_period == "24-hr avg"
+        assert by_key["pm2_5"].cpcb_valid_hours == 24
+        assert by_key["pm2_5"].cpcb_required_hours == 24
+
+        # Hourly CO in any μg/m³ spelling converts * 0.001 -> 2.0 mg/m³ (CPCB sub-index 100)
+        assert by_key["carbon_monoxide"].unit == "μg/m³"
+        assert by_key["carbon_monoxide"].cpcb_avg_value == 2.0
+        assert by_key["carbon_monoxide"].cpcb_avg_unit == "mg/m³"
+        assert by_key["carbon_monoxide"].cpcb_averaging_period == "8-hr avg"
+        assert by_key["carbon_monoxide"].cpcb_valid_hours == 8
+        assert by_key["carbon_monoxide"].cpcb_required_hours == 8
+        assert by_key["carbon_monoxide"].cpcb_sub_index == 100
+
+    # Values on PollutantReading match CPCBSubIndex without recalculation
+    sub_by_key = {s.pollutant_key: s for s in live_res.indian_aqi.sub_indices}
+    co_reading = next(p for p in live_res.pollutants if p.key == "carbon_monoxide")
+    assert co_reading.cpcb_avg_value == sub_by_key["carbon_monoxide"].concentration
+    assert co_reading.cpcb_valid_hours == sub_by_key["carbon_monoxide"].valid_hours
+    assert co_reading.cpcb_required_hours == sub_by_key["carbon_monoxide"].required_hours
+
+
+@pytest.mark.asyncio
+async def test_co_conversion_never_runs_on_mg_m3_or_current_units_substitute(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fixed_now = datetime(2026, 12, 13, 13, 0, tzinfo=timezone.utc)
+    loc = LocationOption(
+        id="kolkata-in",
+        name="Kolkata",
+        country="India",
+        latitude=22.5726,
+        longitude=88.3639,
+        timezone="Asia/Kolkata",
+    )
+    hourly_block = _build_hourly_block(
+        datetime(2026, 12, 12, 19, 0),
+        24,
+        pm2_5=30.0,
+        pm10=50.0,
+        no2=40.0,
+        co=2000.0,
+    )
+    service = OpenMeteoAirQualityService(
+        Settings(air_quality_observation_stale_minutes=180),
+        now_fn=lambda: fixed_now,
+    )
+
+    # 1. Explicit hourly_units mg/m³ for CO must exclude CO from CPCB (never multiply by 0.001)
+    #    and explicit current_units mg/m³ must not pass CO through as μg/m³
+    payload_mg = {
+        "timezone": "Asia/Kolkata",
+        "utc_offset_seconds": 19800,
+        "current_units": {
+            "pm2_5": "μg/m³",
+            "pm10": "μg/m³",
+            "nitrogen_dioxide": "μg/m³",
+            "carbon_monoxide": "mg/m³",
+        },
+        "current": {
+            "time": "2026-12-13T18:00",
+            "us_aqi": 88,
+            "pm2_5": 30.0,
+            "pm10": 50.0,
+            "nitrogen_dioxide": 40.0,
+            "carbon_monoxide": 2.0,
+        },
+        "hourly_units": {
+            "pm2_5": "μg/m³",
+            "pm10": "μg/m³",
+            "nitrogen_dioxide": "μg/m³",
+            "carbon_monoxide": "mg/m³",
+        },
+        "hourly": hourly_block,
+    }
+    caplog.clear()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=payload_mg))
+    ) as client:
+        res_mg = await service.get_air_quality(loc, force_refresh=True, client=client)
+
+    assert res_mg.indian_aqi.status == DataStatus.LIVE
+    assert all(sub.pollutant_key != "carbon_monoxide" for sub in res_mg.indian_aqi.sub_indices)
+    co_mg = next(p for p in res_mg.pollutants if p.key == "carbon_monoxide")
+    assert co_mg.value is None
+    assert co_mg.status == DataStatus.UNAVAILABLE
+    assert co_mg.cpcb_avg_value is None
+    assert co_mg.cpcb_sub_index is None
+    assert co_mg.cpcb_valid_hours is None
+    assert "carbon_monoxide" in caplog.text
+
+    # 2. current_units confirms μg/m³ while hourly_units omits carbon_monoxide -> never substitute!
+    payload_no_hourly_co_unit = {
+        "timezone": "Asia/Kolkata",
+        "utc_offset_seconds": 19800,
+        "current_units": {"pm2_5": "μg/m³", "carbon_monoxide": "μg/m³"},
+        "current": {"time": "2026-12-13T18:00", "pm2_5": 30.0, "carbon_monoxide": 1500.0},
+        "hourly_units": {"pm2_5": "μg/m³", "pm10": "μg/m³", "nitrogen_dioxide": "μg/m³"},
+        "hourly": hourly_block,
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=payload_no_hourly_co_unit))
+    ) as client:
+        res_sub = await service.get_air_quality(loc, force_refresh=True, client=client)
+
+    assert all(sub.pollutant_key != "carbon_monoxide" for sub in res_sub.indian_aqi.sub_indices)
+    co_sub = next(p for p in res_sub.pollutants if p.key == "carbon_monoxide")
+    assert co_sub.value == 1500.0  # current reading valid
+    assert co_sub.cpcb_avg_value is None
+    assert co_sub.cpcb_sub_index is None
+
+
+@pytest.mark.asyncio
+async def test_unknown_or_malformed_units_and_empty_current_never_leak_cpcb_values(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fixed_now = datetime(2026, 12, 13, 13, 0, tzinfo=timezone.utc)
+    loc = LocationOption(
+        id="kolkata-in",
+        name="Kolkata",
+        country="India",
+        latitude=22.5726,
+        longitude=88.3639,
+        timezone="Asia/Kolkata",
+    )
+    hourly_block = _build_hourly_block(datetime(2026, 12, 12, 19, 0), 24)
+    service = OpenMeteoAirQualityService(
+        Settings(air_quality_observation_stale_minutes=180),
+        now_fn=lambda: fixed_now,
+    )
+
+    # 1. Malformed non-dict hourly_units section returns safe invalid_upstream_payload
+    bad_section_payload = {
+        "timezone": "Asia/Kolkata",
+        "current": {"time": "2026-12-13T18:00", "us_aqi": 80},
+        "hourly_units": "ug/m3",
+        "hourly": hourly_block,
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=bad_section_payload))
+    ) as client:
+        bad_sec = await service.get_air_quality(loc, force_refresh=True, client=client)
+    assert bad_sec.data_status == DataStatus.UNAVAILABLE
+    assert bad_sec.error_code == "invalid_upstream_payload"
+
+    # 2. Unknown/incompatible pollutant units exclude affected pollutants & log warnings
+    unknown_units_payload = {
+        "timezone": "Asia/Kolkata",
+        "utc_offset_seconds": 19800,
+        "current_units": {"pm2_5": "ppm", "pm10": "μg/m³"},
+        "current": {"time": "2026-12-13T18:00", "us_aqi": 90, "pm2_5": 0.05, "pm10": 60.0},
+        "hourly_units": {
+            "pm2_5": "ppm",
+            "pm10": "μg/m³",
+            "nitrogen_dioxide": "unknown",
+            "ozone": 123,
+            "sulphur_dioxide": "μg/m³",
+            "carbon_monoxide": "ppb",
+        },
+        "hourly": hourly_block,
+    }
+    caplog.clear()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=unknown_units_payload))
+    ) as client:
+        res_unknown = await service.get_air_quality(loc, force_refresh=True, client=client)
+
+    assert res_unknown.data_status == DataStatus.LIVE
+    assert res_unknown.indian_aqi.status == DataStatus.UNAVAILABLE  # < 3 valid pollutants & PM2.5 excluded
+    by_key = {p.key: p for p in res_unknown.pollutants}
+    assert by_key["pm2_5"].value is None
+    assert by_key["pm2_5"].status == DataStatus.UNAVAILABLE
+    assert by_key["pm2_5"].cpcb_avg_value is None
+    assert by_key["nitrogen_dioxide"].cpcb_avg_value is None
+    assert by_key["ozone"].cpcb_avg_value is None
+    assert by_key["carbon_monoxide"].cpcb_avg_value is None
+    assert by_key["pm10"].cpcb_avg_value == 90.0
+    assert "incompatible or unknown unit" in caplog.text
+
+    # 3. Empty current readings (any_live=False) never attach CPCB averages to PollutantReading
+    empty_current_payload = {
+        "timezone": "Asia/Kolkata",
+        "utc_offset_seconds": 19800,
+        "current": {"time": "2026-12-13T18:00"},
+        "hourly_units": {
+            "pm2_5": "μg/m³",
+            "pm10": "μg/m³",
+            "nitrogen_dioxide": "μg/m³",
+            "carbon_monoxide": "μg/m³",
+        },
+        "hourly": hourly_block,
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=empty_current_payload))
+    ) as client:
+        empty_res = await service.get_air_quality(loc, force_refresh=True, client=client)
+
+    assert empty_res.data_status == DataStatus.UNAVAILABLE
+    assert empty_res.indian_aqi.status == DataStatus.UNAVAILABLE
+    assert all(p.cpcb_avg_value is None for p in empty_res.pollutants)
+    assert all(p.cpcb_sub_index is None for p in empty_res.pollutants)
+    assert all(p.cpcb_valid_hours is None for p in empty_res.pollutants)
+
+
+@pytest.mark.asyncio
+async def test_hourly_trend_enforces_unit_validation_while_preserving_valid_and_legacy_behavior() -> None:
+    fixed_now = datetime(2026, 12, 13, 13, 0, tzinfo=timezone.utc)
+    loc = LocationOption(
+        id="kolkata-in",
+        name="Kolkata",
+        country="India",
+        latitude=22.5726,
+        longitude=88.3639,
+        timezone="Asia/Kolkata",
+    )
+    hourly_block = _build_hourly_block(
+        datetime(2026, 12, 12, 19, 0),
+        24,
+        pm2_5=42.5,
+        pm10=85.0,
+        no2=35.0,
+        co=2000.0,
+        us_aqi=115.0,
+    )
+    service = OpenMeteoAirQualityService(
+        Settings(air_quality_observation_stale_minutes=180),
+        now_fn=lambda: fixed_now,
+    )
+
+    # 1. Incompatible PM2.5 hourly unit ("ppm") must not leak raw values into hourly_trend
+    incompatible_payload = {
+        "timezone": "Asia/Kolkata",
+        "utc_offset_seconds": 19800,
+        "current": {"time": "2026-12-13T18:00", "us_aqi": 115},
+        "hourly_units": {
+            "pm2_5": "ppm",
+            "pm10": "μg/m³",
+            "nitrogen_dioxide": "μg/m³",
+        },
+        "hourly": hourly_block,
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=incompatible_payload))
+    ) as client:
+        bad_trend_res = await service.get_air_quality(loc, force_refresh=True, client=client)
+
+    assert len(bad_trend_res.hourly_trend) == 24
+    assert all(pt.pm2_5 is None for pt in bad_trend_res.hourly_trend)
+    assert all(pt.pm10 == 85.0 for pt in bad_trend_res.hourly_trend)
+    assert all(pt.us_aqi == 115.0 for pt in bad_trend_res.hourly_trend)
+
+    # 2. Valid μg/m³ unit variant preserves hourly_trend PM2.5 and PM10 values
+    valid_units_payload = {
+        "timezone": "Asia/Kolkata",
+        "utc_offset_seconds": 19800,
+        "current": {"time": "2026-12-13T18:00", "us_aqi": 115},
+        "hourly_units": {
+            "pm2_5": "ug/m3",
+            "pm10": "µg/m³",
+            "nitrogen_dioxide": "μg/m³",
+            "carbon_monoxide": "μg/m³",
+        },
+        "hourly": hourly_block,
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=valid_units_payload))
+    ) as client:
+        valid_trend_res = await service.get_air_quality(loc, force_refresh=True, client=client)
+
+    assert len(valid_trend_res.hourly_trend) == 24
+    assert all(pt.pm2_5 == 42.5 for pt in valid_trend_res.hourly_trend)
+    assert all(pt.pm10 == 85.0 for pt in valid_trend_res.hourly_trend)
+
+    # 3. Entirely omitted hourly_units preserves legacy PM2.5/PM10 trend & CPCB while excluding CO
+    legacy_payload = {
+        "timezone": "Asia/Kolkata",
+        "utc_offset_seconds": 19800,
+        "current": {"time": "2026-12-13T18:00", "us_aqi": 115},
+        "hourly": hourly_block,
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=legacy_payload))
+    ) as client:
+        legacy_res = await service.get_air_quality(loc, force_refresh=True, client=client)
+
+    assert len(legacy_res.hourly_trend) == 24
+    assert all(pt.pm2_5 == 42.5 for pt in legacy_res.hourly_trend)
+    assert all(pt.pm10 == 85.0 for pt in legacy_res.hourly_trend)
+    assert legacy_res.indian_aqi.status == DataStatus.LIVE
+    legacy_co = next(p for p in legacy_res.pollutants if p.key == "carbon_monoxide")
+    assert legacy_co.cpcb_avg_value is None
+    assert legacy_co.cpcb_sub_index is None
+    assert legacy_co.trailing_24h_avg_value is None
+
+
+@pytest.mark.asyncio
+async def test_trailing_24h_co_average_thresholds_forecast_isolation_units_and_cache() -> None:
+    fixed_now = datetime(2026, 12, 13, 13, 0, tzinfo=timezone.utc)
+    loc = LocationOption(
+        id="kolkata-in",
+        name="Kolkata",
+        country="India",
+        latitude=22.5726,
+        longitude=88.3639,
+        timezone="Asia/Kolkata",
+    )
+    service = OpenMeteoAirQualityService(
+        Settings(air_quality_cache_ttl_seconds=300, air_quality_observation_stale_minutes=180),
+        now_fn=lambda: fixed_now,
+    )
+
+    # 24 historical/current hours ending at 18:00 IST + 4 future forecast hours
+    times_28 = [
+        (datetime(2026, 12, 12, 19, 0) + timedelta(hours=i)).strftime("%Y-%m-%dT%H:%M")
+        for i in range(28)
+    ]
+
+    # 1. Mixed 24 historical hours (16h @ 1500 + 8h @ 3000 -> 24h mean 2000 μg/m³;
+    #    trailing 8h CPCB CO @ 3000 -> 3.0 mg/m³ sub-index 118) + extreme forecast hours @ 99000.
+    co_series_mixed = [1500.0] * 16 + [3000.0] * 8 + [99000.0] * 4
+    payload_24 = {
+        "timezone": "Asia/Kolkata",
+        "utc_offset_seconds": 19800,
+        "current_units": {
+            "pm2_5": "μg/m³",
+            "pm10": "μg/m³",
+            "nitrogen_dioxide": "μg/m³",
+            "carbon_monoxide": "μg/m³",
+        },
+        "current": {
+            "time": "2026-12-13T18:00",
+            "us_aqi": 102,
+            "pm2_5": 35.0,
+            "pm10": 60.0,
+            "nitrogen_dioxide": 30.0,
+            "carbon_monoxide": 3000.0,
+        },
+        "hourly_units": {
+            "pm2_5": "μg/m³",
+            "pm10": "μg/m³",
+            "nitrogen_dioxide": "μg/m³",
+            "carbon_monoxide": "ug/m3",
+        },
+        "hourly": {
+            "time": times_28,
+            "us_aqi": [102.0] * 28,
+            "pm2_5": [35.0] * 28,
+            "pm10": [60.0] * 28,
+            "nitrogen_dioxide": [30.0] * 28,
+            "carbon_monoxide": co_series_mixed,
+        },
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=payload_24))
+    ) as client:
+        live_res = await service.get_air_quality(loc, force_refresh=True, client=client)
+        cached_res = await service.get_air_quality(loc, client=client)
+
+    for res in (live_res, cached_res):
+        co = next(p for p in res.pollutants if p.key == "carbon_monoxide")
+        # 24h trailing CO in μg/m³ (forecast 99000.0 excluded)
+        assert co.trailing_24h_avg_value == 2000.0
+        assert co.trailing_24h_avg_unit == "μg/m³"
+        assert co.trailing_24h_averaging_period == "24-hr trailing average"
+        assert co.trailing_24h_valid_hours == 24
+        assert co.trailing_24h_required_hours == 24
+        # CPCB 8h CO in mg/m³ remains unchanged
+        assert co.cpcb_avg_value == 3.0
+        assert co.cpcb_avg_unit == "mg/m³"
+        assert co.cpcb_averaging_period == "8-hr avg"
+        assert co.cpcb_valid_hours == 8
+        assert co.cpcb_required_hours == 8
+
+    # 2. Exactly 16 valid hours (remaining 8 are None, negative, or non-numeric) -> available
+    co_16_valid = [None, -100.0, "bad", None, -1.0, None, "NaN", None] + [1800.0] * 16 + [80000.0] * 4
+    payload_16 = {
+        **payload_24,
+        "hourly": {**payload_24["hourly"], "carbon_monoxide": co_16_valid},
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=payload_16))
+    ) as client:
+        res_16 = await service.get_air_quality(loc, force_refresh=True, client=client)
+
+    co_16 = next(p for p in res_16.pollutants if p.key == "carbon_monoxide")
+    assert co_16.trailing_24h_avg_value == 1800.0
+    assert co_16.trailing_24h_avg_unit == "μg/m³"
+    assert co_16.trailing_24h_averaging_period == "24-hr trailing average"
+    assert co_16.trailing_24h_valid_hours == 16
+    assert co_16.trailing_24h_required_hours == 24
+
+    # 3. Exactly 15 valid hours -> unavailable
+    co_15_valid = [None] * 9 + [1800.0] * 15 + [80000.0] * 4
+    payload_15 = {
+        **payload_24,
+        "hourly": {**payload_24["hourly"], "carbon_monoxide": co_15_valid},
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=payload_15))
+    ) as client:
+        res_15 = await service.get_air_quality(loc, force_refresh=True, client=client)
+
+    co_15 = next(p for p in res_15.pollutants if p.key == "carbon_monoxide")
+    assert co_15.trailing_24h_avg_value is None
+    assert co_15.trailing_24h_avg_unit is None
+    assert co_15.trailing_24h_averaging_period is None
+    assert co_15.trailing_24h_valid_hours is None
+    assert co_15.trailing_24h_required_hours is None
+
+    # 4. Incompatible hourly CO unit (mg/m³) excludes both CPCB CO and trailing 24h CO
+    payload_incompatible = {
+        **payload_24,
+        "hourly_units": {**payload_24["hourly_units"], "carbon_monoxide": "mg/m³"},
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=payload_incompatible))
+    ) as client:
+        res_bad_unit = await service.get_air_quality(loc, force_refresh=True, client=client)
+
+    co_bad = next(p for p in res_bad_unit.pollutants if p.key == "carbon_monoxide")
+    assert co_bad.trailing_24h_avg_value is None
+    assert co_bad.cpcb_avg_value is None
+
+    # 5. Empty current readings (UNAVAILABLE envelope) never exposes trailing 24h CO average
+    payload_empty_current = {
+        **payload_24,
+        "current": {"time": "2026-12-13T18:00"},
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=payload_empty_current))
+    ) as client:
+        res_unavail = await service.get_air_quality(loc, force_refresh=True, client=client)
+
+    assert res_unavail.data_status == DataStatus.UNAVAILABLE
+    co_unavail = next(p for p in res_unavail.pollutants if p.key == "carbon_monoxide")
+    assert co_unavail.trailing_24h_avg_value is None
+    assert co_unavail.trailing_24h_valid_hours is None
+
+
+@pytest.mark.asyncio
+async def test_trailing_24h_co_average_window_rolloff_incomplete_history_and_input_hardening() -> None:
+    fixed_now = datetime(2026, 12, 13, 13, 0, tzinfo=timezone.utc)
+    loc = LocationOption(
+        id="kolkata-in",
+        name="Kolkata",
+        country="India",
+        latitude=22.5726,
+        longitude=88.3639,
+        timezone="Asia/Kolkata",
+    )
+    service = OpenMeteoAirQualityService(
+        Settings(air_quality_observation_stale_minutes=180),
+        now_fn=lambda: fixed_now,
+    )
+
+    # 1. Window roll-off: 30 historical hours + 3 forecast hours.
+    #    Oldest 6 hours [0..5] @ 90000.0 and forecast [30..32] @ 95000.0 must both be excluded;
+    #    only the latest 24 historical slots [6..29] @ 1600.0 contribute.
+    times_33 = [
+        (datetime(2026, 12, 12, 13, 0) + timedelta(hours=i)).strftime("%Y-%m-%dT%H:%M")
+        for i in range(33)
+    ]
+    payload_rolloff = {
+        "timezone": "Asia/Kolkata",
+        "utc_offset_seconds": 19800,
+        "current_units": {"pm2_5": "μg/m³", "carbon_monoxide": "μg/m³"},
+        "current": {
+            "time": "2026-12-13T18:00",
+            "us_aqi": 95,
+            "pm2_5": 30.0,
+            "carbon_monoxide": 1600.0,
+        },
+        "hourly_units": {
+            "pm2_5": "μg/m³",
+            "pm10": "μg/m³",
+            "nitrogen_dioxide": "μg/m³",
+            "carbon_monoxide": "μg/m³",
+        },
+        "hourly": {
+            "time": times_33,
+            "us_aqi": [95.0] * 33,
+            "pm2_5": [30.0] * 33,
+            "pm10": [50.0] * 33,
+            "nitrogen_dioxide": [30.0] * 33,
+            "carbon_monoxide": [90000.0] * 6 + [1600.0] * 24 + [95000.0] * 3,
+        },
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=payload_rolloff))
+    ) as client:
+        res_rolloff = await service.get_air_quality(loc, force_refresh=True, client=client)
+
+    co_rolloff = next(p for p in res_rolloff.pollutants if p.key == "carbon_monoxide")
+    assert co_rolloff.trailing_24h_avg_value == 1600.0
+    assert co_rolloff.trailing_24h_avg_unit == "μg/m³"
+    assert co_rolloff.trailing_24h_averaging_period == "24-hr trailing average"
+    assert co_rolloff.trailing_24h_valid_hours == 24
+    assert co_rolloff.trailing_24h_required_hours == 24
+
+    # 2. Incomplete history: 18 valid historical timestamps (with 2 forecast hours ignored)
+    #    calculates average with valid_hours=18 and required_hours=24.
+    times_20 = [
+        (datetime(2026, 12, 13, 1, 0) + timedelta(hours=i)).strftime("%Y-%m-%dT%H:%M")
+        for i in range(20)
+    ]
+    payload_18 = {
+        **payload_rolloff,
+        "hourly": {
+            "time": times_20,
+            "us_aqi": [95.0] * 20,
+            "pm2_5": [30.0] * 20,
+            "pm10": [50.0] * 20,
+            "nitrogen_dioxide": [30.0] * 20,
+            "carbon_monoxide": [1900.0] * 18 + [88000.0] * 2,
+        },
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=payload_18))
+    ) as client:
+        res_18 = await service.get_air_quality(loc, force_refresh=True, client=client)
+
+    co_18 = next(p for p in res_18.pollutants if p.key == "carbon_monoxide")
+    assert co_18.trailing_24h_avg_value == 1900.0
+    assert co_18.trailing_24h_avg_unit == "μg/m³"
+    assert co_18.trailing_24h_averaging_period == "24-hr trailing average"
+    assert co_18.trailing_24h_valid_hours == 18
+    assert co_18.trailing_24h_required_hours == 24
+
+    # 3. Direct helper hardening: safely skips unconvertible objects, None, bools, NaN, inf, negatives
+    mixed_raw: list[object] = [
+        "not-a-number",
+        object(),
+        ["nested"],
+        None,
+        True,
+        False,
+        float("nan"),
+        float("inf"),
+        -25.0,
+    ] + [1750.0] * 15
+    assert compute_trailing_24h_average(mixed_raw, past_slice_end=len(mixed_raw)) is None
+
+    mixed_valid: list[object] = [
+        "bad",
+        object(),
+        None,
+        True,
+        float("nan"),
+        float("-inf"),
+        -1.0,
+        "1750.0",
+    ] + [1750.0] * 15
+    assert compute_trailing_24h_average(mixed_valid, past_slice_end=len(mixed_valid)) == (1750.0, 16, 24)
+
+
+@pytest.mark.asyncio
+async def test_ozone_rolling_8h_peak_boundaries_completeness_units_dst_and_cache() -> None:
+    ist = ZoneInfo("Asia/Kolkata")
+    fixed_now = datetime(2026, 12, 13, 13, 0, tzinfo=timezone.utc)
+    loc = LocationOption(
+        id="kolkata-in",
+        name="Kolkata",
+        country="India",
+        latitude=22.5726,
+        longitude=88.3639,
+        timezone="Asia/Kolkata",
+    )
+    service = OpenMeteoAirQualityService(
+        Settings(air_quality_cache_ttl_seconds=300, air_quality_observation_stale_minutes=180),
+        now_fn=lambda: fixed_now,
+    )
+
+    # 1. Exact 24h bounds + afternoon peak (140.0) vs lower latest CPCB 8h O3 (60.0) +
+    #    forecast (350.0) + pre-boundary exclusion (250.0 at t == obs - 24h) + CO unchanged.
+    #    34 timestamps: [0] = Dec 12 12:00 .. [30] = Dec 13 18:00 (obs), [31..33] forecast.
+    #    Boundary t = obs - 24h is Dec 12 18:00 (idx 6) -> strictly excluded from endpoint set;
+    #    indices [0..6] all carry 250.0, EXCEPT wait: 19:00..23:00 windows overlap [12:00..18:00]!
+    #    Use direct helper for exact lower-boundary exclusion, and test afternoon peak vs CPCB here.
+    times_34 = [
+        (datetime(2026, 12, 12, 12, 0) + timedelta(hours=i)).strftime("%Y-%m-%dT%H:%M")
+        for i in range(34)
+    ]
+    # Dec 13 00:00..07:00 (indices 12..19) peak @ 140.0; Dec 13 11:00..18:00 (indices 23..30) @ 60.0;
+    # Forecast [31..33] @ 350.0; earlier [0..11] @ 50.0.
+    ozone_series = [50.0] * 12 + [140.0] * 8 + [50.0] * 3 + [60.0] * 8 + [350.0] * 3
+    payload_verified = {
+        "timezone": "Asia/Kolkata",
+        "utc_offset_seconds": 19800,
+        "current_units": {
+            "pm2_5": "μg/m³",
+            "ozone": "μg/m³",
+            "carbon_monoxide": "μg/m³",
+        },
+        "current": {
+            "time": "2026-12-13T18:00",
+            "us_aqi": 102,
+            "pm2_5": 35.0,
+            "ozone": 60.0,
+            "carbon_monoxide": 1600.0,
+        },
+        "hourly_units": {
+            "pm2_5": "μg/m³",
+            "pm10": "μg/m³",
+            "nitrogen_dioxide": "μg/m³",
+            "ozone": "ug/m3",
+            "carbon_monoxide": "μg/m³",
+        },
+        "hourly": {
+            "time": times_34,
+            "us_aqi": [102.0] * 34,
+            "pm2_5": [35.0] * 34,
+            "pm10": [60.0] * 34,
+            "nitrogen_dioxide": [30.0] * 34,
+            "ozone": ozone_series,
+            "carbon_monoxide": [1600.0] * 34,
+        },
+    }
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=payload_verified))
+    ) as client:
+        live_res = await service.get_air_quality(loc, force_refresh=True, client=client)
+        cached_res = await service.get_air_quality(loc, client=client)
+
+    for res in (live_res, cached_res):
+        o3 = next(p for p in res.pollutants if p.key == "ozone")
+        co = next(p for p in res.pollutants if p.key == "carbon_monoxide")
+        assert o3.rolling_8h_max_24h_value == 140.0
+        assert o3.rolling_8h_max_24h_unit == "μg/m³"
+        assert o3.rolling_8h_max_24h_unit_provenance == "hourly_units_verified"
+        assert o3.rolling_8h_max_24h_period == "24-hr trailing peak of 8-hr rolling averages"
+        assert o3.rolling_8h_max_24h_valid_windows == 24
+        assert o3.rolling_8h_max_24h_required_windows == 24
+        # Existing CPCB 8h O3 and both CO averages unchanged
+        assert o3.cpcb_avg_value == 60.0
+        assert o3.cpcb_averaging_period == "8-hr avg"
+        assert co.cpcb_avg_value == 1.6
+        assert co.cpcb_avg_unit == "mg/m³"
+        assert co.trailing_24h_avg_value == 1600.0
+        assert co.trailing_24h_avg_unit == "μg/m³"
+
+    # 2. Assumed unit provenance when hourly_units is omitted (legacy fallback preserved)
+    payload_assumed = {
+        k: v for k, v in payload_verified.items() if k != "hourly_units"
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=payload_assumed))
+    ) as client:
+        assumed_res = await service.get_air_quality(loc, force_refresh=True, client=client)
+
+    o3_assumed = next(p for p in assumed_res.pollutants if p.key == "ozone")
+    assert o3_assumed.rolling_8h_max_24h_value == 140.0
+    assert o3_assumed.rolling_8h_max_24h_unit_provenance == "hourly_units_absent_assumed_ug_m3"
+
+    # 3. Incompatible ozone hourly unit ("ppm") returns None safely
+    payload_ppm = {
+        **payload_verified,
+        "hourly_units": {**payload_verified["hourly_units"], "ozone": "ppm"},
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=payload_ppm))
+    ) as client:
+        ppm_res = await service.get_air_quality(loc, force_refresh=True, client=client)
+
+    o3_ppm = next(p for p in ppm_res.pollutants if p.key == "ozone")
+    assert o3_ppm.rolling_8h_max_24h_value is None
+    assert o3_ppm.rolling_8h_max_24h_unit_provenance is None
+
+    # 4. Empty current readings (UNAVAILABLE envelope) never expose ozone rolling peak
+    payload_empty_current = {
+        **payload_verified,
+        "current": {"time": "2026-12-13T18:00"},
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=payload_empty_current))
+    ) as client:
+        unavail_res = await service.get_air_quality(loc, force_refresh=True, client=client)
+
+    o3_unavail = next(p for p in unavail_res.pollutants if p.key == "ozone")
+    assert unavail_res.data_status == DataStatus.UNAVAILABLE
+    assert o3_unavail.rolling_8h_max_24h_value is None
+    assert o3_unavail.rolling_8h_max_24h_unit_provenance is None
+
+    # 5. Non-hour observation_time (23:30) over 00:00..23:00 grid -> exact 24 endpoints
+    times_2330 = [
+        (datetime(2026, 11, 24, 23, 0) + timedelta(hours=i)).strftime("%Y-%m-%dT%H:%M")
+        for i in range(26)  # Nov 24 23:00 (outside >) + Nov 25 00:00..23:00 (24) + Nov 26 00:00 (forecast)
+    ]
+    res_2330 = compute_trailing_24h_rolling_8h_max(
+        times_2330,
+        [40.0] + [80.0] * 24 + [400.0],
+        past_slice_end=25,
+        observation_time="2026-11-25T23:30",
+        default_tz=ist,
+    )
+    assert res_2330 == (80.0, 20, 24)  # Nov 25 00..03 have 2..5 pts (<6); Nov 25 04..23 = 20 valid windows
+
+    # Strict lower boundary: single timestamp exactly at obs - 24h (with 10.0) is excluded as an endpoint,
+    # whereas obs - 23h .. obs form endpoints cleanly (24 endpoints total, not 25).
+    times_exact_bound = [
+        (datetime(2026, 12, 12, 18, 0) + timedelta(hours=i)).strftime("%Y-%m-%dT%H:%M")
+        for i in range(25)  # 18:00 prev day .. 18:00 today (25 slots)
+    ]
+    bound_res = compute_trailing_24h_rolling_8h_max(
+        times_exact_bound,
+        [50.0] * 25,
+        past_slice_end=25,
+        observation_time="2026-12-13T18:00",
+        default_tz=ist,
+    )
+    # 18:00 prev day excluded as endpoint -> only 19:00..18:00 (24 endpoints) checked;
+    # 19:00..22:00 prev day have 2..5 pts (<6) -> 23:00..18:00 = 20 valid windows (<=24)
+    assert bound_res == (50.0, 20, 24)
+
+    # 6. 18/24 vs 17/24 valid windows (23 contiguous hours -> 18 valid; 22 hours -> None)
+    times_23h = [
+        (datetime(2026, 12, 12, 20, 0) + timedelta(hours=i)).strftime("%Y-%m-%dT%H:%M")
+        for i in range(23)
+    ]
+    assert compute_trailing_24h_rolling_8h_max(
+        times_23h,
+        [75.0] * 23,
+        past_slice_end=23,
+        observation_time="2026-12-13T18:00",
+        default_tz=ist,
+    ) == (75.0, 18, 24)
+
+    assert (
+        compute_trailing_24h_rolling_8h_max(
+            times_23h[1:],
+            [75.0] * 22,
+            past_slice_end=22,
+            observation_time="2026-12-13T18:00",
+            default_tz=ist,
+        )
+        is None
+    )
+
+    # 7. 6/8 vs 5/8 valid hourly observations inside a high peak window
+    times_30 = [
+        (datetime(2026, 12, 12, 13, 0) + timedelta(hours=i)).strftime("%Y-%m-%dT%H:%M")
+        for i in range(30)
+    ]
+    # Window ending at idx 15 (8 slots: idx 8..15): 6 values @ 180.0 + 2 None -> mean 180.0 wins over 60.0
+    o3_6of8: list[Any] = [60.0] * 8 + [180.0, 180.0, None, 180.0, -5.0, 180.0, 180.0, 180.0] + [60.0] * 14
+    res_6of8 = compute_trailing_24h_rolling_8h_max(
+        times_30,
+        o3_6of8,
+        past_slice_end=30,
+        observation_time="2026-12-13T18:00",
+        default_tz=ist,
+    )
+    assert res_6of8 is not None and res_6of8[0] == 180.0
+
+    # Reduce peak window idx 8..15 to 5/8 valid (add invalid float("nan") / bool):
+    # all 5 windows hitting the 3 invalid slots [9, 10, 12] have only 5/8 valid and are skipped;
+    # the next qualifying 6/8 window [10..17] has four 180.0 + two 60.0 -> 840/6 = 140.0, with 19/24 valid windows.
+    o3_5of8: list[Any] = [60.0] * 8 + [180.0, float("nan"), None, 180.0, True, 180.0, 180.0, 180.0] + [60.0] * 14
+    res_5of8 = compute_trailing_24h_rolling_8h_max(
+        times_30,
+        o3_5of8,
+        past_slice_end=30,
+        observation_time="2026-12-13T18:00",
+        default_tz=ist,
+    )
+    assert res_5of8 == (140.0, 19, 24)
+
+    # 8. Gapped, duplicate, and out-of-order timestamps + sub-hourly safety + invalid values
+    # Missing 8 hours in the middle -> fewer than 18 windows -> None
+    times_gapped = times_30[:10] + times_30[18:]
+    assert (
+        compute_trailing_24h_rolling_8h_max(
+            times_gapped,
+            [90.0] * len(times_gapped),
+            past_slice_end=len(times_gapped),
+            observation_time="2026-12-13T18:00",
+            default_tz=ist,
+        )
+        is None
+    )
+
+    # Duplicate timestamp early (after 10 entries) truncates prefix -> < 18 windows -> None
+    times_dup = times_30[:10] + [times_30[9]] + times_30[10:]
+    assert (
+        compute_trailing_24h_rolling_8h_max(
+            times_dup,
+            [90.0] * len(times_dup),
+            past_slice_end=_find_past_slice_end(times_dup, "2026-12-13T18:00", default_tz=ist),
+            observation_time="2026-12-13T18:00",
+            default_tz=ist,
+        )
+        is None
+    )
+
+    # Out-of-order timestamp stops prefix safely
+    times_ooo = times_30[:10] + [times_30[8]] + times_30[11:]
+    assert (
+        compute_trailing_24h_rolling_8h_max(
+            times_ooo,
+            [90.0] * len(times_ooo),
+            past_slice_end=len(times_ooo),
+            observation_time="2026-12-13T18:00",
+            default_tz=ist,
+        )
+        is None
+    )
+
+    # Sub-hourly observations inserted into hourly timeline cannot inflate window count
+    times_subhourly: list[str] = []
+    vals_subhourly: list[float] = []
+    for i in range(10):
+        base = datetime(2026, 12, 13, 9, 0) + timedelta(hours=i)
+        times_subhourly.append(base.strftime("%Y-%m-%dT%H:%M"))
+        vals_subhourly.append(70.0)
+        if i < 9:
+            times_subhourly.append((base + timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M"))
+            vals_subhourly.append(200.0)
+    assert (
+        compute_trailing_24h_rolling_8h_max(
+            times_subhourly,
+            vals_subhourly,
+            past_slice_end=len(times_subhourly),
+            observation_time="2026-12-13T18:00",
+            default_tz=ist,
+        )
+        is None
+    )
+
+    # 9. DST transitions: naive ambiguous / nonexistent timestamps truncate prefix -> Unavailable
+    ny_tz = ZoneInfo("America/New_York")
+    # Fall-back 2026-11-01: naive 01:00 is ambiguous; observation later at 18:00 leaves < 18 endpoints
+    ny_fallback_times = [
+        (datetime(2026, 10, 31, 18, 0) + timedelta(hours=i)).strftime("%Y-%m-%dT%H:%M")
+        for i in range(25)
+    ]
+    assert (
+        compute_trailing_24h_rolling_8h_max(
+            ny_fallback_times,
+            [80.0] * 25,
+            past_slice_end=_find_past_slice_end(ny_fallback_times, "2026-11-01T18:00", default_tz=ny_tz),
+            observation_time="2026-11-01T18:00",
+            default_tz=ny_tz,
+        )
+        is None
+    )
+
+    # Spring-forward 2026-03-08: naive 02:00 nonexistent truncates prefix -> None
+    ny_spring_times = [
+        (datetime(2026, 3, 7, 18, 0) + timedelta(hours=i)).strftime("%Y-%m-%dT%H:%M")
+        for i in range(25)
+    ]
+    assert (
+        compute_trailing_24h_rolling_8h_max(
+            ny_spring_times,
+            [80.0] * 25,
+            past_slice_end=_find_past_slice_end(ny_spring_times, "2026-03-08T18:00", default_tz=ny_tz),
+            observation_time="2026-03-08T18:00",
+            default_tz=ny_tz,
+        )
+        is None
+    )
+
+    # Aware 25-hour fall-back day spans only 24 elapsed hours in (obs - 24h, obs] -> required_windows stays 24
+    ny_aware_start = datetime(2026, 10, 31, 20, 0, tzinfo=ny_tz).astimezone(timezone.utc)
+    ny_aware_times = [
+        (ny_aware_start + timedelta(hours=i)).astimezone(ny_tz).isoformat()
+        for i in range(30)
+    ]
+    aware_res = compute_trailing_24h_rolling_8h_max(
+        ny_aware_times,
+        [85.0] * 30,
+        past_slice_end=30,
+        observation_time=ny_aware_times[-1],
+        default_tz=ny_tz,
+    )
+    assert aware_res == (85.0, 24, 24)

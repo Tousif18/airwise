@@ -207,6 +207,12 @@ export function formatTimestamp(isoString) {
   });
 }
 
+export function formatFetchedLabel(isoString) {
+  const formatted = formatTimestamp(isoString);
+  if (formatted === "—") return null;
+  return `Fetched: ${formatted}`;
+}
+
 export function formatObservationTime(isoString) {
   if (!isoString) return "—";
   const parts = String(isoString).split("T");

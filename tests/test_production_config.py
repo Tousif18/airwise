@@ -306,3 +306,40 @@ def test_unhandled_500_returns_safe_response_with_correlation_id(caplog) -> None
     assert "exception_type=RuntimeError" in caplog.text
     assert "boom secret diagnostic detail" not in response.text
     assert "boom secret diagnostic detail" not in caplog.text
+
+
+def test_gemini_and_proxy_defaults_consistent_across_config_render_and_example(
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_FALLBACK_MODELS", raising=False)
+    monkeypatch.delenv("GEMINI_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("GEMINI_TOTAL_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("RATE_LIMIT_TRUST_CF_CONNECTING_IP", raising=False)
+
+    settings = Settings(_env_file="/nonexistent/path/.env")
+    assert settings.gemini_model == "gemini-3.8-flash"
+    assert settings.gemini_fallback_models == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
+    ]
+    assert settings.gemini_timeout_seconds == 14.0
+    assert settings.gemini_total_timeout_seconds == 45.0
+    # Warm backend budget (Open-Meteo 10s + Gemini total 45s) fits inside 60s frontend AI timeout
+    assert settings.air_quality_total_timeout_seconds + settings.gemini_total_timeout_seconds < 60.0
+    assert settings.rate_limit_trust_cf_connecting_ip is False
+
+    root = Path(__file__).resolve().parents[1]
+    render_yaml = (root / "render.yaml").read_text(encoding="utf-8")
+    env_example = (root / "backend" / ".env.example").read_text(encoding="utf-8")
+
+    assert 'value: "gemini-3.8-flash"' in render_yaml
+    assert 'value: "gemini-3.5-flash-lite,gemini-3.5-flash"' in render_yaml
+    assert 'value: "14.0"' in render_yaml
+    assert 'value: "45.0"' in render_yaml
+    assert 'value: "false"' in render_yaml
+    assert "GEMINI_MODEL=gemini-3.8-flash" in env_example
+    assert "GEMINI_FALLBACK_MODELS=gemini-3.5-flash-lite,gemini-3.5-flash" in env_example
+    assert "GEMINI_TIMEOUT_SECONDS=14.0" in env_example
+    assert "GEMINI_TOTAL_TIMEOUT_SECONDS=45.0" in env_example
+    assert "RATE_LIMIT_TRUST_CF_CONNECTING_IP=false" in env_example

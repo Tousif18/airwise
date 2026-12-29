@@ -84,6 +84,19 @@ class PollutantReading(BaseModel):
     cpcb_avg_value: float | None = None
     cpcb_avg_unit: str | None = None
     cpcb_averaging_period: str | None = None
+    cpcb_valid_hours: int | None = None
+    cpcb_required_hours: int | None = None
+    trailing_24h_avg_value: float | None = None
+    trailing_24h_avg_unit: str | None = None
+    trailing_24h_averaging_period: str | None = None
+    trailing_24h_valid_hours: int | None = None
+    trailing_24h_required_hours: int | None = None
+    rolling_8h_max_24h_value: float | None = None
+    rolling_8h_max_24h_unit: str | None = None
+    rolling_8h_max_24h_unit_provenance: str | None = None
+    rolling_8h_max_24h_period: str | None = None
+    rolling_8h_max_24h_valid_windows: int | None = None
+    rolling_8h_max_24h_required_windows: int | None = None
 
 
 class HourlyTrendPoint(BaseModel):

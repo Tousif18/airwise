@@ -60,6 +60,22 @@ class PollutantSnapshot(BaseModel):
     value_kind: ValueKind = ValueKind.ESTIMATED
     cpcb_sub_index: int | None = None
     cpcb_category: str | None = None
+    cpcb_avg_value: float | None = None
+    cpcb_avg_unit: str | None = None
+    cpcb_averaging_period: str | None = None
+    cpcb_valid_hours: int | None = None
+    cpcb_required_hours: int | None = None
+    trailing_24h_avg_value: float | None = None
+    trailing_24h_avg_unit: str | None = None
+    trailing_24h_averaging_period: str | None = None
+    trailing_24h_valid_hours: int | None = None
+    trailing_24h_required_hours: int | None = None
+    rolling_8h_max_24h_value: float | None = None
+    rolling_8h_max_24h_unit: str | None = None
+    rolling_8h_max_24h_unit_provenance: str | None = None
+    rolling_8h_max_24h_period: str | None = None
+    rolling_8h_max_24h_valid_windows: int | None = None
+    rolling_8h_max_24h_required_windows: int | None = None
 
 
 class CurrentConditionsSummary(BaseModel):
@@ -119,6 +135,9 @@ class AssistantStructuredResponse(BaseModel):
     response_source: ResponseSourceMode
     is_ai_generated: bool
     model_used: str | None = None
+    primary_model: str | None = None
+    model_fallback_used: bool = False
+    attempted_models: list[str] = Field(default_factory=list)
     fallback_reason: str | None = None
     disclaimer: str = (
         "Informational urban air-quality guidance only — not medical diagnosis or treatment."

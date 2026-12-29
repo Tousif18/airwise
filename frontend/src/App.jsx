@@ -160,7 +160,9 @@ export default function App() {
         );
       }
       if (forceRefresh) {
-        const remaining = cooldownTrackerRef.current.recordAttempt();
+        const remaining = cooldownTrackerRef.current.recordAttempt({
+          retryAfterSeconds: err?.retryAfterSeconds,
+        });
         setRefreshCooldownSeconds(remaining);
       }
     } finally {

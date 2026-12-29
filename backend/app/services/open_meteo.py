@@ -433,9 +433,164 @@ def _find_past_slice_end(
     return end_idx
 
 
+_UG_M3_CANONICAL = "μg/m³"
+_CO_24H_WINDOW_HOURS = 24
+_CO_24H_MIN_VALID_HOURS = 16
+_O3_ROLLING_WINDOW_HOURS = 8
+_O3_WINDOW_MIN_VALID_HOURS = 6
+_O3_TRAILING_PERIOD_HOURS = 24
+_O3_MIN_VALID_WINDOWS = 18
+
+
+def _parse_finite_non_negative_float(raw_val: Any) -> float | None:
+    """Convert raw numeric observation to finite, non-negative float without rounding."""
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    try:
+        numeric = float(raw_val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(numeric) or numeric < 0:
+        return None
+    return numeric
+
+
+def compute_trailing_24h_average(
+    series: list[Any] | None,
+    past_slice_end: int,
+    *,
+    window_hours: int = _CO_24H_WINDOW_HOURS,
+    min_valid_hours: int = _CO_24H_MIN_VALID_HOURS,
+) -> tuple[float, int, int] | None:
+    """Compute a trailing 24-hour arithmetic mean in μg/m³ up to past_slice_end without forecast hours."""
+    if not series or past_slice_end <= 0:
+        return None
+    start_idx = max(0, past_slice_end - window_hours)
+    valid_vals: list[float] = []
+    for raw_val in series[start_idx:past_slice_end]:
+        numeric = _parse_finite_non_negative_float(raw_val)
+        if numeric is not None:
+            valid_vals.append(numeric)
+    if len(valid_vals) < min_valid_hours:
+        return None
+    return round(sum(valid_vals) / len(valid_vals), 2), len(valid_vals), window_hours
+
+
+def compute_trailing_24h_rolling_8h_max(
+    times: list[Any],
+    series: list[Any] | None,
+    past_slice_end: int,
+    *,
+    observation_time: str | None,
+    default_tz: tzinfo | None = None,
+    period_hours: int = _O3_TRAILING_PERIOD_HOURS,
+    window_hours: int = _O3_ROLLING_WINDOW_HOURS,
+    min_valid_hours: int = _O3_WINDOW_MIN_VALID_HOURS,
+    min_valid_windows: int = _O3_MIN_VALID_WINDOWS,
+) -> tuple[float, int, int] | None:
+    """Compute trailing-24h peak of hourly-aligned rolling 8-hour ozone means in μg/m³."""
+    if not times or not series or not observation_time or past_slice_end <= 0:
+        return None
+
+    obs_dt = parse_open_meteo_timestamp(observation_time, default_tz=default_tz)
+    if obs_dt is None:
+        return None
+
+    limit = min(past_slice_end, len(times), len(series))
+    parsed_points: list[tuple[datetime, float | None]] = []
+    prev_dt: datetime | None = None
+    for idx in range(limit):
+        ts_dt = parse_open_meteo_timestamp(times[idx], default_tz=default_tz)
+        if ts_dt is None or (prev_dt is not None and ts_dt <= prev_dt) or ts_dt > obs_dt:
+            break
+        prev_dt = ts_dt
+        parsed_points.append((ts_dt, _parse_finite_non_negative_float(series[idx])))
+
+    if not parsed_points:
+        return None
+
+    period_start = obs_dt - timedelta(hours=period_hours)
+    eligible_endpoints = [
+        pt_dt for pt_dt, _ in parsed_points if period_start < pt_dt <= obs_dt
+    ]
+    if not eligible_endpoints:
+        return None
+
+    anchor_dt = eligible_endpoints[-1]
+    window_means: list[float] = []
+    for end_dt in eligible_endpoints:
+        anchor_delta = int((anchor_dt - end_dt).total_seconds())
+        if anchor_delta < 0 or anchor_delta >= period_hours * 3600 or anchor_delta % 3600 != 0:
+            continue
+
+        slot_values: dict[int, float] = {}
+        for pt_dt, pt_val in parsed_points:
+            if pt_val is None:
+                continue
+            delta_sec = int((end_dt - pt_dt).total_seconds())
+            if 0 <= delta_sec < window_hours * 3600 and delta_sec % 3600 == 0:
+                slot_values[delta_sec // 3600] = pt_val
+
+        if len(slot_values) >= min_valid_hours:
+            window_means.append(sum(slot_values.values()) / len(slot_values))
+
+    if len(window_means) < min_valid_windows:
+        return None
+
+    return round(max(window_means), 2), len(window_means), period_hours
+
+
+def _normalize_micrograms_per_cubic_meter(raw_unit: Any) -> str | None:
+    """Normalize equivalent μg/m³ unit strings; return None for unknown or incompatible units."""
+    if not isinstance(raw_unit, str):
+        return None
+    normalized = (
+        raw_unit.strip()
+        .lower()
+        .replace("\u00b5", "u")
+        .replace("\u03bc", "u")
+        .replace("\u00b3", "3")
+    )
+    if normalized == "ug/m3":
+        return _UG_M3_CANONICAL
+    return None
+
+
+def _is_hourly_unit_eligible_for_cpcb(
+    pollutant_key: str,
+    hourly_units: dict[str, Any] | None,
+    has_hourly_values: bool,
+) -> bool:
+    """Verify hourly pollutant unit compatibility without falling back to current_units.
+
+    CO requires explicit hourly_units confirmation of μg/m³ before CPCB's * 0.001 conversion runs.
+    """
+    if hourly_units is None:
+        if pollutant_key == "carbon_monoxide":
+            if has_hourly_values:
+                logger.warning(
+                    "Excluding hourly %s from CPCB calculation: 'hourly_units' missing so μg/m³ cannot be confirmed",
+                    pollutant_key,
+                )
+            return False
+        return True
+
+    raw_unit = hourly_units.get(pollutant_key)
+    if _normalize_micrograms_per_cubic_meter(raw_unit) == _UG_M3_CANONICAL:
+        return True
+
+    if has_hourly_values or raw_unit is not None:
+        logger.warning(
+            "Excluding hourly %s from CPCB calculation due to incompatible or unknown unit: %r",
+            pollutant_key,
+            raw_unit,
+        )
+    return False
+
+
 def _validate_open_meteo_sections(
     payload: Any,
-) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any] | None]:
     """Validate Open-Meteo payload root and top-level sections before indexing."""
     if not isinstance(payload, dict):
         logger.warning(
@@ -487,6 +642,17 @@ def _validate_open_meteo_sections(
             error_code="invalid_upstream_payload",
         )
 
+    raw_hourly_units = payload.get("hourly_units")
+    if raw_hourly_units is not None and not isinstance(raw_hourly_units, dict):
+        logger.warning(
+            "Open-Meteo air-quality 'hourly_units' section is not an object (%s)",
+            type(raw_hourly_units).__name__,
+        )
+        raise OpenMeteoUpstreamError(
+            "Air-quality data is temporarily unavailable due to an invalid provider response.",
+            error_code="invalid_upstream_payload",
+        )
+
     hourly = raw_hourly if raw_hourly is not None else {}
     for field_name in _HOURLY_SERIES_KEYS:
         series = hourly.get(field_name)
@@ -505,6 +671,7 @@ def _validate_open_meteo_sections(
         raw_current if raw_current is not None else {},
         raw_units if raw_units is not None else {},
         hourly,
+        raw_hourly_units if isinstance(raw_hourly_units, dict) else None,
     )
 
 
@@ -515,7 +682,7 @@ def _parse_open_meteo_payload(
     observation_stale_minutes: int = 180,
 ) -> AirQualityOverviewResponse:
     """Transform Open-Meteo JSON into AirWise overview response with CPCB AQI."""
-    current, current_units, hourly = _validate_open_meteo_sections(payload)
+    current, current_units, hourly, hourly_units = _validate_open_meteo_sections(payload)
 
     payload_timezone = payload.get("timezone")
     raw_utc_offset = payload.get("utc_offset_seconds")
@@ -567,6 +734,12 @@ def _parse_open_meteo_payload(
         "sulphur_dioxide",
     ):
         raw_series = hourly.get(key) or []
+        if not _is_hourly_unit_eligible_for_cpcb(
+            key,
+            hourly_units=hourly_units,
+            has_hourly_values=len(raw_series) > 0,
+        ):
+            continue
         hourly_series[key] = [
             _to_float_or_none(raw_series[idx]) if idx < len(raw_series) else None
             for idx in range(len(times))
@@ -588,6 +761,22 @@ def _parse_open_meteo_payload(
         )
         indian_aqi = indian_aqi.model_copy(update={"unavailable_reason": reason})
     sub_index_map = {item.pollutant_key: item for item in indian_aqi.sub_indices}
+    co_trailing_24h = compute_trailing_24h_average(
+        hourly_series.get("carbon_monoxide"),
+        past_slice_end=past_slice_end,
+    )
+    o3_rolling_peak = compute_trailing_24h_rolling_8h_max(
+        times,
+        hourly_series.get("ozone"),
+        past_slice_end=past_slice_end,
+        observation_time=observation_time,
+        default_tz=resolved_tz,
+    )
+    o3_unit_provenance = (
+        ("hourly_units_verified" if hourly_units is not None else "hourly_units_absent_assumed_ug_m3")
+        if o3_rolling_peak is not None
+        else None
+    )
 
     pollutants: list[PollutantReading] = []
     for spec in POLLUTANT_SPECS:
@@ -595,11 +784,23 @@ def _parse_open_meteo_payload(
         val = _to_float_or_none(current.get(key))
         sub = sub_index_map.get(key)
         raw_unit = current_units.get(key)
-        unit = (
-            raw_unit.strip()
-            if isinstance(raw_unit, str) and raw_unit.strip()
-            else spec["default_unit"]
-        )
+        normalized_unit = _normalize_micrograms_per_cubic_meter(raw_unit)
+        if normalized_unit is not None:
+            unit = normalized_unit
+        elif isinstance(raw_unit, str) and raw_unit.strip():
+            if val is not None:
+                logger.warning(
+                    "Excluding current %s reading due to incompatible or unknown unit: %r",
+                    key,
+                    raw_unit,
+                )
+            val = None
+            unit = raw_unit.strip()
+        else:
+            unit = spec["default_unit"]
+        co_24h = co_trailing_24h if key == "carbon_monoxide" else None
+        o3_peak = o3_rolling_peak if key == "ozone" else None
+        o3_prov = o3_unit_provenance if key == "ozone" else None
         pollutants.append(
             PollutantReading(
                 key=key,
@@ -616,12 +817,29 @@ def _parse_open_meteo_payload(
                 cpcb_avg_value=sub.concentration if sub else None,
                 cpcb_avg_unit=sub.unit if sub else None,
                 cpcb_averaging_period=sub.averaging_period if sub else None,
+                cpcb_valid_hours=sub.valid_hours if sub else None,
+                cpcb_required_hours=sub.required_hours if sub else None,
+                trailing_24h_avg_value=co_24h[0] if co_24h is not None else None,
+                trailing_24h_avg_unit=_UG_M3_CANONICAL if co_24h is not None else None,
+                trailing_24h_averaging_period="24-hr trailing average" if co_24h is not None else None,
+                trailing_24h_valid_hours=co_24h[1] if co_24h is not None else None,
+                trailing_24h_required_hours=co_24h[2] if co_24h is not None else None,
+                rolling_8h_max_24h_value=o3_peak[0] if o3_peak is not None else None,
+                rolling_8h_max_24h_unit=_UG_M3_CANONICAL if o3_peak is not None else None,
+                rolling_8h_max_24h_unit_provenance=o3_prov,
+                rolling_8h_max_24h_period=(
+                    "24-hr trailing peak of 8-hr rolling averages"
+                    if o3_peak is not None
+                    else None
+                ),
+                rolling_8h_max_24h_valid_windows=o3_peak[1] if o3_peak is not None else None,
+                rolling_8h_max_24h_required_windows=o3_peak[2] if o3_peak is not None else None,
             )
         )
 
     hourly_aqi = hourly.get("us_aqi") or []
-    hourly_pm25 = hourly.get("pm2_5") or []
-    hourly_pm10 = hourly.get("pm10") or []
+    hourly_pm25 = hourly_series.get("pm2_5") or []
+    hourly_pm10 = hourly_series.get("pm10") or []
 
     chart_start = max(0, past_slice_end - 18) if times else 0
     chart_end = min(len(times), chart_start + 24)
@@ -645,13 +863,43 @@ def _parse_open_meteo_payload(
             HourlyTrendPoint(
                 time=ts,
                 us_aqi=_to_float_or_none(hourly_aqi[idx]) if idx < len(hourly_aqi) else None,
-                pm2_5=_to_float_or_none(hourly_pm25[idx]) if idx < len(hourly_pm25) else None,
-                pm10=_to_float_or_none(hourly_pm10[idx]) if idx < len(hourly_pm10) else None,
+                pm2_5=hourly_pm25[idx] if idx < len(hourly_pm25) else None,
+                pm10=hourly_pm10[idx] if idx < len(hourly_pm10) else None,
                 value_kind=kind,
             )
         )
 
-    any_live = us_aqi is not None or any(p.value is not None for p in pollutants)
+    any_live = (
+        us_aqi is not None
+        or european_aqi is not None
+        or any(p.value is not None for p in pollutants)
+    )
+    if not any_live:
+        pollutants = [
+            p.model_copy(
+                update={
+                    "cpcb_sub_index": None,
+                    "cpcb_category": None,
+                    "cpcb_avg_value": None,
+                    "cpcb_avg_unit": None,
+                    "cpcb_averaging_period": None,
+                    "cpcb_valid_hours": None,
+                    "cpcb_required_hours": None,
+                    "trailing_24h_avg_value": None,
+                    "trailing_24h_avg_unit": None,
+                    "trailing_24h_averaging_period": None,
+                    "trailing_24h_valid_hours": None,
+                    "trailing_24h_required_hours": None,
+                    "rolling_8h_max_24h_value": None,
+                    "rolling_8h_max_24h_unit": None,
+                    "rolling_8h_max_24h_unit_provenance": None,
+                    "rolling_8h_max_24h_period": None,
+                    "rolling_8h_max_24h_valid_windows": None,
+                    "rolling_8h_max_24h_required_windows": None,
+                }
+            )
+            for p in pollutants
+        ]
     overall_status = DataStatus.LIVE if any_live else DataStatus.UNAVAILABLE
     if any_live:
         obs_is_stale, obs_stale_reason = evaluate_observation_staleness(
